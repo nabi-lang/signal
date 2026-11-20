@@ -1,0 +1,319 @@
+//! N-dimensional FFTs: one 1-d transform per chosen axis, each over
+//! every line of the array along that axis (row-column method).
+
+use pkg::SignalError;
+use pkg::convert::{split, join_shape, reals};
+use pkg::fft::plan::{Plan, Norm};
+use pkg::fft::real::RealPlan;
+use core::array::{Array, Matrix};
+use core::num::Complex;
+
+/// `axes`, or every axis; each must be below the rank.
+fn pick<const N: usize>(what: str, axes: List<usize>?) throws (SignalError) -> List<usize> {
+    let ax = axes ?? List::from_fn(N, |i| i);
+    for a in ax {
+        if a >= N {
+            throw SignalError::value(f"`{what}` axis", f"{a}", f"an axis below the rank {N} (0 to {N - 1})");
+        }
+    }
+    ax
+}
+
+/// The step between neighbours along `axis` of a row-major `shape`.
+fn stride<const N: usize>(shape: [usize; N], axis: usize) -> usize {
+    let s: usize = 1;
+    for k in axis + 1..N {
+        s *= shape[k];
+    }
+    s
+}
+
+// Element counts from which the lines of one axis are split over the
+// worker pool (below it the copying costs more than it saves).
+const PAR_MIN: usize = 1 << 15;
+
+// Copy lines `lo..hi` (along an axis of length `l`, stride `s`) out of
+// `(re, im)` end to end, or back with `back`. Consecutive lines of one
+// outer index sit side by side, so the loop walks `t` outside and `q`
+// inside: the strided side is the small block, not the big array.
+fn shuttle(re: List<f64>, im: List<f64>, gr: List<f64>, gi: List<f64>, lo: usize, hi: usize, l: usize, s: usize, back: bool) {
+    if s == 1 {
+        let o = lo * l;
+        let n = (hi - lo) * l;
+        if back {
+            for i in 0..n {
+                re[o + i] = gr[i];
+                im[o + i] = gi[i];
+            }
+        } else {
+            for i in 0..n {
+                gr[i] = re[o + i];
+                gi[i] = im[o + i];
+            }
+        }
+        return;
+    }
+    let q = lo;
+    while q < hi {
+        // A run of lines sharing the outer index.
+        let o = q / s;
+        let end = if (o + 1) * s < hi { (o + 1) * s } else { hi };
+        let b0 = o * l * s + q % s;
+        let w = end - q;
+        for t in 0..l {
+            let src = b0 + t * s;
+            for k in 0..w {
+                let d = (q - lo + k) * l + t;
+                if back {
+                    re[src + k] = gr[d];
+                    im[src + k] = gi[d];
+                } else {
+                    gr[d] = re[src + k];
+                    gi[d] = im[src + k];
+                }
+            }
+        }
+        q = end;
+    }
+}
+
+// Transform the `count` lines of `l` points laid end to end in `(gr, gi)`.
+fn lines_in(p: Plan, gr: List<f64>, gi: List<f64>, count: usize, l: usize, norm: Norm, inverse: bool) {
+    let lr = List::filled(l, 0.0);
+    let li = List::filled(l, 0.0);
+    let f = norm.scale(l, inverse);
+    for k in 0..count {
+        for t in 0..l {
+            lr[t] = gr[k * l + t];
+            li[t] = gi[k * l + t];
+        }
+        if inverse { p.raw(li, lr); } else { p.raw(lr, li); }
+        for t in 0..l {
+            gr[k * l + t] = lr[t] * f;
+            gi[k * l + t] = li[t] * f;
+        }
+    }
+}
+
+/// Transform every line along `axis` of the row-major `(re, im)`. Large
+/// arrays split the lines over `par` workers, each with its own plan.
+pub(pkg) fn along_split<const N: usize>(re: List<f64>, im: List<f64>, shape: [usize; N], axis: usize, norm: Norm, inverse: bool) throws (SignalError) {
+    let l = shape[axis];
+    let total = re.len();
+    if total == 0 { return; }
+    let s = stride(shape, axis);
+    let lines = total / l;
+    let p = try Plan::new(l);
+    if s == 1 && (total < PAR_MIN || task::cpu_count() < 2) {
+        // Contiguous lines, one thread: transform them in place.
+        lines_in(p, re, im, lines, l, norm, inverse);
+        return;
+    }
+    let workers = task::cpu_count();
+    let par_ok = total >= PAR_MIN && lines >= 2 && workers > 1;
+    // Blocks of lines: one per task, or cache-sized ones on one thread.
+    let per = if par_ok {
+        let groups = if lines < 4 * workers { lines } else { 4 * workers };
+        (lines + groups - 1) / groups
+    } else {
+        let b = 4096 / l;
+        if b < 1 { 1 } else if b > lines { lines } else { b }
+    };
+    if !par_ok {
+        let gr = List::filled(per * l, 0.0);
+        let gi = List::filled(per * l, 0.0);
+        let lo: usize = 0;
+        while lo < lines {
+            let hi = if lo + per < lines { lo + per } else { lines };
+            shuttle(re, im, gr, gi, lo, hi, l, s, false);
+            lines_in(p, gr, gi, hi - lo, l, norm, inverse);
+            shuttle(re, im, gr, gi, lo, hi, l, s, true);
+            lo = hi;
+        }
+        return;
+    }
+    let items: List<(usize, usize, List<f64>, List<f64>)> = List::new();
+    let lo: usize = 0;
+    while lo < lines {
+        let hi = if lo + per < lines { lo + per } else { lines };
+        let gr = List::filled((hi - lo) * l, 0.0);
+        let gi = List::filled((hi - lo) * l, 0.0);
+        shuttle(re, im, gr, gi, lo, hi, l, s, false);
+        items.push((lo, hi, gr, gi));
+        lo = hi;
+    }
+    let done = par::map(items, |it: (usize, usize, List<f64>, List<f64>)| -> (usize, usize, List<f64>, List<f64>) {
+        let (lo, hi, gr, gi) = it;
+        // l >= 1 here, so the plan cannot fail.
+        let q = try! Plan::new(l);
+        lines_in(q, gr, gi, hi - lo, l, norm, inverse);
+        (lo, hi, gr, gi)
+    });
+    for (lo, hi, gr, gi) in done {
+        shuttle(re, im, gr, gi, lo, hi, l, s, true);
+    }
+}
+
+fn nonempty<const N: usize>(what: str, shape: [usize; N], axes: List<usize>) throws (SignalError) {
+    for a in axes {
+        if shape[a] == 0 {
+            throw SignalError::length(f"`{what}` axis {a} length", 0, "at least 1 along every transformed axis");
+        }
+    }
+}
+
+/// The N-d DFT of `x` over `axes` (every axis by default), in the
+/// order given; an axis named twice is transformed twice.
+///
+/// ```nabi
+/// use signal::fft::fftn;
+/// use core::array::Array;
+/// use core::num::Complex;
+///
+/// let x: Array<f64, 2> = [[1, 2], [3, 4]];
+/// let y = try fftn(signal::complex(x));
+/// println(signal::real(y)); // [[10.0, -2.0], [-4.0, 0.0]]
+/// let rows = try fftn(signal::complex(x), axes: [1]);
+/// println(signal::real(rows)); // [[3.0, -1.0], [7.0, -1.0]]
+/// ```
+pub fn fftn<const N: usize>(x: Array<Complex<f64>, N>, axes: List<usize>? = none, norm: Norm = Norm::Backward) throws (SignalError) -> Array<Complex<f64>, N> {
+    let ax = try pick::<N>("fftn", axes);
+    let shape = x.shape();
+    try nonempty("fftn", shape, ax);
+    let (re, im) = split(x);
+    for a in ax {
+        try along_split(re, im, shape, a, norm, false);
+    }
+    join_shape(re, im, shape)
+}
+
+/// The inverse of `fftn` over the same `axes`.
+///
+/// ```nabi
+/// use signal::fft::{fftn, ifftn};
+/// use core::array::Array;
+///
+/// let x: Array<f64, 2> = [[1, 2], [3, 4]];
+/// let back = try ifftn(try fftn(signal::complex(x)));
+/// println(signal::real(back)); // [[1.0, 2.0], [3.0, 4.0]]
+/// ```
+pub fn ifftn<const N: usize>(x: Array<Complex<f64>, N>, axes: List<usize>? = none, norm: Norm = Norm::Backward) throws (SignalError) -> Array<Complex<f64>, N> {
+    let ax = try pick::<N>("ifftn", axes);
+    let shape = x.shape();
+    try nonempty("ifftn", shape, ax);
+    let (re, im) = split(x);
+    for a in ax {
+        try along_split(re, im, shape, a, norm, true);
+    }
+    join_shape(re, im, shape)
+}
+
+/// The 2-d DFT of a matrix (`fftn` over both axes).
+///
+/// ```nabi
+/// use signal::fft::fft2;
+/// use core::array::Matrix;
+///
+/// let m: Matrix<f64> = [[1, 0], [0, 0]];
+/// println(signal::real(try fft2(signal::complex(m)))); // [[1.0, 1.0], [1.0, 1.0]]
+/// ```
+pub fn fft2(x: Matrix<Complex<f64>>, norm: Norm = Norm::Backward) throws (SignalError) -> Matrix<Complex<f64>> {
+    try fftn(x, axes: [0, 1], norm: norm)
+}
+
+/// The inverse of `fft2`.
+///
+/// ```nabi
+/// use signal::fft::{fft2, ifft2};
+/// use core::array::Matrix;
+///
+/// let m: Matrix<f64> = [[1, 2], [3, 4]];
+/// println(signal::real(try ifft2(try fft2(signal::complex(m))))); // [[1.0, 2.0], [3.0, 4.0]]
+/// ```
+pub fn ifft2(x: Matrix<Complex<f64>>, norm: Norm = Norm::Backward) throws (SignalError) -> Matrix<Complex<f64>> {
+    try ifftn(x, axes: [0, 1], norm: norm)
+}
+
+/// The N-d DFT of a real array: the last axis keeps bins `0..=n/2`
+/// (`rfft`), the others are full complex transforms.
+///
+/// ```nabi
+/// use signal::fft::rfftn;
+/// use core::array::Array;
+///
+/// let x: Array<f64, 2> = [[1, 2, 3, 4], [0, 0, 0, 0]];
+/// println(try rfftn(x).shape()); // [2, 3]
+/// ```
+pub fn rfftn<const N: usize>(x: Array<f64, N>, norm: Norm = Norm::Backward) throws (SignalError) -> Array<Complex<f64>, N> {
+    let shape = x.shape();
+    let all = List::from_fn(N, |i| i);
+    try nonempty("rfftn", shape, all);
+    let n = shape[N - 1];
+    let nb = n / 2 + 1;
+    let rows = x.len() / n;
+    let xs = reals(x);
+    let p = try RealPlan::new(n);
+    let re: List<f64> = List::with_capacity(rows * nb);
+    let im: List<f64> = List::with_capacity(rows * nb);
+    let line = List::filled(n, 0.0);
+    for r in 0..rows {
+        for t in 0..n {
+            line[t] = xs[r * n + t];
+        }
+        let (a, b) = try p.forward_split(line, norm);
+        for k in 0..nb {
+            re.push(a[k]);
+            im.push(b[k]);
+        }
+    }
+    let out_shape = shape;
+    out_shape[N - 1] = nb;
+    for a in 0..N - 1 {
+        try along_split(re, im, out_shape, a, norm, false);
+    }
+    join_shape(re, im, out_shape)
+}
+
+/// The inverse of `rfftn`: `n` is the length of the last axis of the
+/// result (default `2 * (bins - 1)`).
+///
+/// ```nabi
+/// use signal::fft::{rfftn, irfftn};
+/// use core::array::Array;
+///
+/// let x: Array<f64, 2> = [[1, 2, 3], [4, 5, 6]];
+/// println(try irfftn(try rfftn(x), n: 3)); // [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]] (to rounding)
+/// ```
+pub fn irfftn<const N: usize>(x: Array<Complex<f64>, N>, n: usize? = none, norm: Norm = Norm::Backward) throws (SignalError) -> Array<f64, N> {
+    let shape = x.shape();
+    let all = List::from_fn(N, |i| i);
+    try nonempty("irfftn", shape, all);
+    let nb = shape[N - 1];
+    let n = n ?? 2 * (nb - 1);
+    if n == 0 {
+        throw SignalError::length("`irfftn` last axis length", 0, "at least 1 (pass `n:`)");
+    }
+    let (re, im) = split(x);
+    for a in 0..N - 1 {
+        try along_split(re, im, shape, a, norm, true);
+    }
+    let rows = x.len() / nb;
+    let want = n / 2 + 1;
+    let p = try RealPlan::new(n);
+    let out: List<f64> = List::with_capacity(rows * n);
+    let lr = List::filled(want, 0.0);
+    let li = List::filled(want, 0.0);
+    for r in 0..rows {
+        for k in 0..want {
+            lr[k] = if k < nb { re[r * nb + k] } else { 0.0 };
+            li[k] = if k < nb { im[r * nb + k] } else { 0.0 };
+        }
+        let line = try p.inverse_split(lr, li, norm);
+        for t in 0..n {
+            out.push(line[t]);
+        }
+    }
+    let out_shape = shape;
+    out_shape[N - 1] = n;
+    Array::view_list(out, out_shape)
+}

@@ -1,0 +1,518 @@
+//! IIR design the classical way (as SciPy's `iirfilter`): an analog
+//! low-pass prototype's zeros, poles and gain; a frequency transform to
+//! the band; the bilinear transform with pre-warped edges; then pairing
+//! into second-order sections, poles nearest the unit circle last (the
+//! pairing of SciPy's `zpk2sos`), which keeps high orders well
+//! conditioned where a single `b` / `a` would not be.
+
+use pkg::SignalError;
+use pkg::convert::vector;
+use pkg::filter::Band;
+use pkg::filter::poly::{aberth, expand_real};
+use core::array::{Array, Matrix, Vector};
+use core::num::Complex;
+
+/// The analog prototype to design from.
+///
+/// ```nabi
+/// use signal::filter::{Band, Iir, iirfilter};
+///
+/// let z = try iirfilter(3, Band::Lowpass(0.2), Iir::Cheby1(0.5));
+/// println(z.poles.len()); // 3
+/// ```
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Iir {
+    /// Butterworth: maximally flat pass band.
+    Butter,
+    /// Chebyshev type I: equiripple pass band, ripple `rp` dB.
+    Cheby1(f64),
+    /// Chebyshev type II: equiripple stop band, `rs` dB down.
+    Cheby2(f64),
+    /// Bessel (phase-normalized): maximally flat group delay.
+    Bessel,
+}
+
+/// A filter as its zeros, poles and gain:
+/// `H(z) = gain * prod(z - zeros) / prod(z - poles)`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Zpk {
+    pub zeros: List<Complex<f64>>;
+    pub poles: List<Complex<f64>>;
+    pub gain: f64;
+}
+
+fn c(re: f64, im: f64) -> Complex<f64> { Complex { re: re, im: im } }
+
+fn prod(xs: List<Complex<f64>>) -> Complex<f64> {
+    let p = c(1.0, 0.0);
+    for z in xs { p = p * z; }
+    p
+}
+
+fn neg_prod(xs: List<Complex<f64>>) -> Complex<f64> {
+    let p = c(1.0, 0.0);
+    for z in xs { p = p * (-z); }
+    p
+}
+
+fn butter_proto(n: usize) -> Zpk {
+    // p_k = -exp(i pi m / 2N), m = -N + 1, -N + 3, .., N - 1
+    let poles: List<Complex<f64>> = List::new();
+    let nf = n as f64;
+    for k in 0..n {
+        let m = 2.0 * (k as f64) - nf + 1.0;
+        let t = f64::PI * m / (2.0 * nf);
+        poles.push(c(-t.cos(), -t.sin()));
+    }
+    Zpk { zeros: [], poles: poles, gain: 1.0 }
+}
+
+fn cheby1_proto(n: usize, rp: f64) -> Zpk {
+    let nf = n as f64;
+    let eps = (10.0 ** (0.1 * rp) - 1.0).sqrt();
+    let mu = (1.0 / eps).asinh() / nf;
+    let poles: List<Complex<f64>> = List::new();
+    for k in 0..n {
+        let m = 2.0 * (k as f64) - nf + 1.0;
+        let t = f64::PI * m / (2.0 * nf);
+        // -sinh(mu + i t)
+        poles.push(c(-mu.sinh() * t.cos(), -mu.cosh() * t.sin()));
+    }
+    let k = neg_prod(poles).re;
+    let k = if n % 2 == 0 { k / (1.0 + eps * eps).sqrt() } else { k };
+    Zpk { zeros: [], poles: poles, gain: k }
+}
+
+fn cheby2_proto(n: usize, rs: f64) -> Zpk {
+    let nf = n as f64;
+    let de = 1.0 / (10.0 ** (0.1 * rs) - 1.0).sqrt();
+    let mu = (1.0 / de).asinh() / nf;
+    let zeros: List<Complex<f64>> = List::new();
+    let k: i64 = -(n as i64) + 1;
+    while k < n as i64 {
+        // Odd orders skip m = 0 (its zero is at infinity).
+        if k != 0 {
+            let s = (f64::PI * (k as f64) / (2.0 * nf)).sin();
+            // -conj(i / s)
+            zeros.push(c(0.0, 1.0 / s));
+        }
+        k += 2;
+    }
+    let poles: List<Complex<f64>> = List::new();
+    for j in 0..n {
+        let m = 2.0 * (j as f64) - nf + 1.0;
+        let t = f64::PI * m / (2.0 * nf);
+        let p = c(-t.cos(), -t.sin());
+        let q = c(mu.sinh() * p.re, mu.cosh() * p.im);
+        poles.push(q.recip());
+    }
+    let g = (neg_prod(poles) / neg_prod(zeros)).re;
+    Zpk { zeros: zeros, poles: poles, gain: g }
+}
+
+/// Poles of the phase-normalized Bessel prototype: the roots of the
+/// reverse Bessel polynomial theta_N(s) = sum_k (2N - k)! / (2^(N - k)
+/// k! (N - k)!) s^k, scaled by a_0^(-1/N) so the asymptotes match
+/// Butterworth. theta is evaluated by its three-term recurrence
+/// theta_n = (2n - 1) theta_(n-1) + s^2 theta_(n-2), far better
+/// conditioned than its huge coefficients.
+fn bessel_proto(n: usize) -> Zpk {
+    let theta = |s: Complex<f64>| -> (Complex<f64>, Complex<f64>) {
+        let one = c(1.0, 0.0);
+        // (theta_(k-2), theta_(k-1)) and their derivatives.
+        let t0 = one;
+        let t1 = s + 1.0;
+        let d0 = c(0.0, 0.0);
+        let d1 = one;
+        for k in 2..=n {
+            let m = (2 * k - 1) as f64;
+            let t2 = t1 * m + s * s * t0;
+            let d2 = d1 * m + s * t0 * 2.0 + s * s * d0;
+            t0 = t1;
+            t1 = t2;
+            d0 = d1;
+            d1 = d2;
+        }
+        (t1, d1)
+    };
+    // a_0 = (2N)! / (2^N N!), the product of the root moduli.
+    let a0 = 1.0;
+    for k in 1..=n {
+        a0 *= ((n + k) as f64) / 2.0;
+    }
+    let r = a0.pow(1.0 / (n as f64));
+    let roots = aberth(n, theta, r);
+    let s = 1.0 / r;
+    let poles = List::from_fn(roots.len(), |i| roots[i] * s);
+    // prod(-p) is 1 in exact arithmetic; the computed roots' product
+    // makes the DC gain 1 to rounding.
+    Zpk { zeros: [], poles: poles, gain: neg_prod(poles).re }
+}
+
+/// The analog prototype of `kind` and order `n`, cutoff 1 rad/s.
+fn prototype(kind: Iir, n: usize) -> Zpk {
+    match kind {
+        Butter => butter_proto(n),
+        Cheby1(rp) => cheby1_proto(n, rp),
+        Cheby2(rs) => cheby2_proto(n, rs),
+        Bessel => bessel_proto(n),
+    }
+}
+
+fn scaled(xs: List<Complex<f64>>, s: f64) -> List<Complex<f64>> {
+    List::from_fn(xs.len(), |i| xs[i] * s)
+}
+
+fn lp2lp(z: Zpk, wo: f64) -> Zpk {
+    let deg = z.poles.len() - z.zeros.len();
+    Zpk { zeros: scaled(z.zeros, wo), poles: scaled(z.poles, wo), gain: z.gain * wo ** (deg as i32) }
+}
+
+fn lp2hp(z: Zpk, wo: f64) -> Zpk {
+    let deg = z.poles.len() - z.zeros.len();
+    let zh = List::from_fn(z.zeros.len(), |i| wo / z.zeros[i]);
+    let ph = List::from_fn(z.poles.len(), |i| wo / z.poles[i]);
+    for _ in 0..deg { zh.push(c(0.0, 0.0)); }
+    let g = z.gain * (neg_prod(z.zeros) / neg_prod(z.poles)).re;
+    Zpk { zeros: zh, poles: ph, gain: g }
+}
+
+// Each x becomes x +/- sqrt(x^2 - wo^2).
+fn split_pairs(xs: List<Complex<f64>>, wo: f64) -> List<Complex<f64>> {
+    let out: List<Complex<f64>> = List::new();
+    for x in xs {
+        let d = (x * x - wo * wo).sqrt();
+        out.push(x + d);
+    }
+    for x in xs {
+        let d = (x * x - wo * wo).sqrt();
+        out.push(x - d);
+    }
+    out
+}
+
+fn lp2bp(z: Zpk, wo: f64, bw: f64) -> Zpk {
+    let deg = z.poles.len() - z.zeros.len();
+    let zb = split_pairs(scaled(z.zeros, bw / 2.0), wo);
+    let pb = split_pairs(scaled(z.poles, bw / 2.0), wo);
+    for _ in 0..deg { zb.push(c(0.0, 0.0)); }
+    Zpk { zeros: zb, poles: pb, gain: z.gain * bw ** (deg as i32) }
+}
+
+fn lp2bs(z: Zpk, wo: f64, bw: f64) -> Zpk {
+    let deg = z.poles.len() - z.zeros.len();
+    let zh = List::from_fn(z.zeros.len(), |i| (bw / 2.0) / z.zeros[i]);
+    let ph = List::from_fn(z.poles.len(), |i| (bw / 2.0) / z.poles[i]);
+    let zb = split_pairs(zh, wo);
+    let pb = split_pairs(ph, wo);
+    for _ in 0..deg { zb.push(c(0.0, wo)); }
+    for _ in 0..deg { zb.push(c(0.0, -wo)); }
+    let g = z.gain * (neg_prod(z.zeros) / neg_prod(z.poles)).re;
+    Zpk { zeros: zb, poles: pb, gain: g }
+}
+
+/// The bilinear transform s = 2 fs (z - 1) / (z + 1).
+fn bilinear(z: Zpk, fs: f64) -> Zpk {
+    let deg = z.poles.len() - z.zeros.len();
+    let f2 = 2.0 * fs;
+    let zz = List::from_fn(z.zeros.len(), |i| (f2 + z.zeros[i]) / (f2 - z.zeros[i]));
+    let pz = List::from_fn(z.poles.len(), |i| (f2 + z.poles[i]) / (f2 - z.poles[i]));
+    for _ in 0..deg { zz.push(c(-1.0, 0.0)); }
+    let num = prod(List::from_fn(z.zeros.len(), |i| f2 - z.zeros[i]));
+    let den = prod(List::from_fn(z.poles.len(), |i| f2 - z.poles[i]));
+    Zpk { zeros: zz, poles: pz, gain: z.gain * (num / den).re }
+}
+
+fn check_order(what: str, n: usize) throws (SignalError) {
+    if n == 0 || n > 64 {
+        throw SignalError::length(f"`{what}` order", n, "1 to 64 (above that, cascade filters or use an FIR from `firwin`)");
+    }
+}
+
+fn check_db(what: str, kind: Iir) throws (SignalError) {
+    match kind {
+        Cheby1(rp) => if !(rp > 0.0) || !rp.is_finite() {
+            throw SignalError::value(f"`{what}` pass-band ripple rp", f"{rp}", "a finite rp > 0 in dB (0.5 or 1 are common)");
+        },
+        Cheby2(rs) => if !(rs > 0.0) || !rs.is_finite() {
+            throw SignalError::value(f"`{what}` stop-band attenuation rs", f"{rs}", "a finite rs > 0 in dB (40 or 60 are common)");
+        },
+        _ => {},
+    }
+}
+
+/// The digital IIR filter of order `n` (`2n` for band-pass and
+/// band-stop) of `kind` for `band`, edges in units of `fs`, as zeros,
+/// poles and gain. Turn it into sections with `to_sos`.
+///
+/// ```nabi
+/// use signal::filter::{Band, Iir, iirfilter};
+///
+/// let z = try iirfilter(2, Band::Bandpass(0.2, 0.4), Iir::Butter);
+/// println(z.poles.len()); // 4
+/// ```
+pub fn iirfilter(n: usize, band: Band, kind: Iir, fs: f64 = 2.0) throws (SignalError) -> Zpk {
+    try design("iirfilter", n, band, kind, fs)
+}
+
+fn design(what: str, n: usize, band: Band, kind: Iir, fs: f64) throws (SignalError) -> Zpk {
+    try check_order(what, n);
+    try check_db(what, kind);
+    if kind == Iir::Bessel && n > 16 {
+        throw SignalError::length(f"`{what}` Bessel order", n, "1 to 16 (the Bessel polynomial's roots lose accuracy above that; cascade two lower-order filters instead)");
+    }
+    let (lo, hi) = try band.normalized(what, fs);
+    // Pre-warp so the edges land where asked; design at fs = 2.
+    let fsd = 2.0;
+    let wl = 2.0 * fsd * (f64::PI * lo / fsd).tan();
+    let wh = 2.0 * fsd * (f64::PI * hi / fsd).tan();
+    let proto = prototype(kind, n);
+    let analog = match band {
+        Lowpass(_) => lp2lp(proto, wl),
+        Highpass(_) => lp2hp(proto, wl),
+        Bandpass(_, _) => lp2bp(proto, (wl * wh).sqrt(), wh - wl),
+        Bandstop(_, _) => lp2bs(proto, (wl * wh).sqrt(), wh - wl),
+    };
+    bilinear(analog, fsd)
+}
+
+/// A Butterworth filter as second-order sections.
+///
+/// ```nabi
+/// use signal::filter::{Band, butter};
+///
+/// let sos = try butter(2, Band::Lowpass(0.5));
+/// println(sos); // [[0.2928.., 0.5857.., 0.2928.., 1.0, 0.0, 0.1715..]]
+/// ```
+pub fn butter(n: usize, band: Band, fs: f64 = 2.0) throws (SignalError) -> Matrix<f64> {
+    (try design("butter", n, band, Iir::Butter, fs)).to_sos()
+}
+
+/// A Chebyshev type I filter with `rp` dB of pass-band ripple, as
+/// second-order sections.
+///
+/// ```nabi
+/// use signal::filter::{Band, cheby1};
+///
+/// let sos = try cheby1(4, 1.0, Band::Highpass(300.0), fs: 8000.0);
+/// println(sos.shape()); // [2, 6]
+/// ```
+pub fn cheby1(n: usize, rp: f64, band: Band, fs: f64 = 2.0) throws (SignalError) -> Matrix<f64> {
+    (try design("cheby1", n, band, Iir::Cheby1(rp), fs)).to_sos()
+}
+
+/// A Chebyshev type II filter `rs` dB down in the stop band, as
+/// second-order sections. The edges are where the stop band starts.
+///
+/// ```nabi
+/// use signal::filter::{Band, cheby2};
+///
+/// let sos = try cheby2(4, 40.0, Band::Lowpass(0.3));
+/// println(sos.shape()); // [2, 6]
+/// ```
+pub fn cheby2(n: usize, rs: f64, band: Band, fs: f64 = 2.0) throws (SignalError) -> Matrix<f64> {
+    (try design("cheby2", n, band, Iir::Cheby2(rs), fs)).to_sos()
+}
+
+/// A Bessel filter (phase-normalized, as SciPy's default), as
+/// second-order sections: nearly constant group delay in the pass band.
+/// Orders 1 to 16; the poles are good to about 1e-11 up to order 12 and
+/// 1e-9 at 16.
+///
+/// ```nabi
+/// use signal::filter::{Band, bessel};
+///
+/// let sos = try bessel(4, Band::Lowpass(0.2));
+/// println(sos.shape()); // [2, 6]
+/// ```
+pub fn bessel(n: usize, band: Band, fs: f64 = 2.0) throws (SignalError) -> Matrix<f64> {
+    (try design("bessel", n, band, Iir::Bessel, fs)).to_sos()
+}
+
+// Conjugate pairs once (upper half plane), then reals; im exactly 0 for
+// the reals. Roots closer than `tol` to the axis count as real.
+fn cplxreal(xs: List<Complex<f64>>) -> List<Complex<f64>> {
+    let out: List<Complex<f64>> = List::new();
+    let reals: List<Complex<f64>> = List::new();
+    for z in xs {
+        let tol = 100.0 * f64::EPSILON * (z.abs() + 1.0);
+        if z.im.abs() <= tol {
+            reals.push(c(z.re, 0.0));
+        } else if z.im > 0.0 {
+            out.push(z);
+        }
+    }
+    out.sort_by(|a, b| a.re.total_cmp(b.re));
+    reals.sort_by(|a, b| a.re.total_cmp(b.re));
+    for z in reals { out.push(z); }
+    out
+}
+
+fn is_real(z: Complex<f64>) -> bool { z.im == 0.0 }
+
+// Index into `xs` of the item nearest `to` that `want` accepts.
+fn nearest(xs: List<Complex<f64>>, to: Complex<f64>, want: fn(Complex<f64>) -> bool) -> usize? {
+    let best: usize? = none;
+    let bd = f64::INFINITY;
+    for i in 0..xs.len() {
+        if want(xs[i]) {
+            let d = (xs[i] - to).abs();
+            if d < bd {
+                bd = d;
+                best = i;
+            }
+        }
+    }
+    best
+}
+
+// The section with these (at most two) zeros and poles, gain 1.
+fn section(z: List<Complex<f64>>, p: List<Complex<f64>>) -> List<f64> {
+    let b = expand_real(z);
+    let a = expand_real(p);
+    let row = List::filled(6, 0.0);
+    for i in 0..b.len() { row[3 - b.len() + i] = b[i]; }
+    for i in 0..a.len() { row[6 - a.len() + i] = a[i]; }
+    row
+}
+
+impl Zpk {
+    /// The filter as second-order sections, one row
+    /// `[b0, b1, b2, 1, a1, a2]` per section, poles nearest the unit
+    /// circle in the last row and the gain in the first (SciPy's
+    /// `zpk2sos` with nearest pairing).
+    ///
+    /// ```nabi
+    /// use signal::filter::{Band, Iir, iirfilter};
+    ///
+    /// let sos = (try iirfilter(3, Band::Lowpass(0.5), Iir::Butter)).to_sos();
+    /// println(sos.shape()); // [2, 6]
+    /// ```
+    pub fn to_sos(self) -> Matrix<f64> {
+        let z = self.zeros.clone();
+        let p = self.poles.clone();
+        while z.len() < p.len() { z.push(c(0.0, 0.0)); }
+        while p.len() < z.len() { p.push(c(0.0, 0.0)); }
+        let nsec = (p.len() + 1) / 2;
+        if nsec == 0 {
+            return Array::view_list([self.gain, 0.0, 0.0, 1.0, 0.0, 0.0], [1, 6]);
+        }
+        if p.len() % 2 == 1 {
+            p.push(c(0.0, 0.0));
+            z.push(c(0.0, 0.0));
+        }
+        let z = cplxreal(z);
+        let p = cplxreal(p);
+        let rows: List<List<f64>> = List::filled(nsec, []);
+        let si = nsec;
+        while si > 0 {
+            si -= 1;
+            // The pole nearest the unit circle.
+            let pi: usize = 0;
+            for i in 1..p.len() {
+                if (1.0 - p[i].abs()).abs() < (1.0 - p[pi].abs()).abs() { pi = i; }
+            }
+            let p1 = p.remove(pi);
+            let nreal_p = p.iter().filter(|x| is_real(x)).count();
+            let nreal_z = z.iter().filter(|x| is_real(x)).count();
+            if is_real(p1) && nreal_p == 0 {
+                // The last real pole.
+                let zi = nearest(z, p1, |x| is_real(x)) ?? 0;
+                let z1 = z.remove(zi);
+                rows[si] = section([z1], [p1]);
+            } else if p.len() + 1 == z.len() && !is_real(p1) && nreal_p == 1 && nreal_z == 1 {
+                // One real pole and zero left: this pole takes a complex zero.
+                let zi = nearest(z, p1, |x| !is_real(x)) ?? 0;
+                let z1 = z.remove(zi);
+                rows[si] = section([z1, z1.conj()], [p1, p1.conj()]);
+            } else {
+                let p2 = if is_real(p1) {
+                    let pj: usize? = none;
+                    for i in 0..p.len() {
+                        if is_real(p[i]) {
+                            match pj {
+                                j: usize => if (p[i].abs() - 1.0).abs() < (p[j].abs() - 1.0).abs() { pj = i; },
+                                none => pj = i,
+                            }
+                        }
+                    }
+                    p.remove(pj ?? 0)
+                } else {
+                    p1.conj()
+                };
+                if z.len() > 0 {
+                    let zi = nearest(z, p1, |_| true) ?? 0;
+                    let z1 = z.remove(zi);
+                    if !is_real(z1) {
+                        rows[si] = section([z1, z1.conj()], [p1, p2]);
+                    } else if z.len() > 0 {
+                        let zj = nearest(z, p1, |x| is_real(x)) ?? 0;
+                        let z2 = z.remove(zj);
+                        rows[si] = section([z1, z2], [p1, p2]);
+                    } else {
+                        rows[si] = section([z1], [p1, p2]);
+                    }
+                } else {
+                    rows[si] = section([], [p1, p2]);
+                }
+            }
+        }
+        let flat: List<f64> = List::with_capacity(6 * nsec);
+        for r in 0..nsec {
+            for j in 0..6usize {
+                let v = rows[r][j];
+                flat.push(if r == 0 && j < 3 { v * self.gain } else { v });
+            }
+        }
+        Array::view_list(flat, [nsec, 6])
+    }
+
+    /// The filter as one transfer function `(b, a)`, coefficients of
+    /// z^0, z^-1, ... Exact for low orders; for high orders keep the
+    /// sections, whose rounding error stays small.
+    ///
+    /// ```nabi
+    /// use signal::filter::{Band, Iir, iirfilter};
+    ///
+    /// let (b, a) = (try iirfilter(1, Band::Lowpass(0.5), Iir::Butter)).to_ba();
+    /// println(b); // [0.5, 0.5]
+    /// println(a); // [1.0, 0.0] (to rounding)
+    /// ```
+    pub fn to_ba(self) -> (Vector<f64>, Vector<f64>) {
+        let b = expand_real(self.zeros);
+        let a = expand_real(self.poles);
+        // Same length: pad the shorter at the end (powers of z^-1).
+        while b.len() < a.len() { b.push(0.0); }
+        while a.len() < b.len() { a.push(0.0); }
+        let b = List::from_fn(b.len(), |i| b[i] * self.gain);
+        (vector(b), vector(a))
+    }
+}
+
+/// One `(b, a)` from second-order sections (the product of the rows).
+///
+/// ```nabi
+/// use signal::filter::{Band, butter, sos_to_ba};
+///
+/// let (b, a) = sos_to_ba(try butter(1, Band::Lowpass(0.5)));
+/// println(b); // [0.5, 0.5, 0.0]
+/// ```
+pub fn sos_to_ba(sos: Matrix<f64>) -> (Vector<f64>, Vector<f64>) {
+    let b: List<f64> = [1.0];
+    let a: List<f64> = [1.0];
+    let rows = sos.shape()[0];
+    let mul = |x: List<f64>, y: List<f64>| -> List<f64> {
+        let out = List::filled(x.len() + y.len() - 1, 0.0);
+        for i in 0..x.len() {
+            for j in 0..y.len() {
+                out[i + j] += x[i] * y[j];
+            }
+        }
+        out
+    };
+    for r in 0..rows {
+        b = mul(b, [sos[r, 0], sos[r, 1], sos[r, 2]]);
+        a = mul(a, [sos[r, 3], sos[r, 4], sos[r, 5]]);
+    }
+    (vector(b), vector(a))
+}

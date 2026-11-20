@@ -1,0 +1,65 @@
+//! Digital filters: FIR and IIR design, filtering (causal and
+//! zero-phase), frequency response, resampling and detrending. Filter
+//! coefficients follow SciPy: `b` / `a` highest power of z^-1 last
+//! (`b[0] + b[1] z^-1 + ..`), second-order sections as rows
+//! `[b0, b1, b2, a0, a1, a2]` of a matrix.
+
+pub mod apply;
+pub mod fir;
+pub mod iir;
+pub(pkg) mod poly;
+pub mod resample;
+pub mod response;
+
+pub use apply::{lfilter, lfilter_state, lfilter_zi, sosfilt, sosfilt_state, sosfilt_zi, filtfilt, sosfiltfilt};
+pub use fir::firwin;
+pub use iir::{Iir, Zpk, iirfilter, butter, cheby1, cheby2, bessel, sos_to_ba};
+pub use resample::{resample, decimate, detrend, Detrend};
+pub use response::{freqz, sosfreqz, Response};
+
+use pkg::SignalError;
+
+/// The pass band of a filter, edges in the units of the sampling rate
+/// `fs` the design function takes (with the default `fs = 2.0` an edge
+/// of 1 is the Nyquist frequency, as SciPy). Every edge lies strictly
+/// between 0 and `fs / 2`, and a band's low edge is below its high one.
+///
+/// ```nabi
+/// use signal::filter::{Band, butter};
+///
+/// let sos = try butter(4, Band::Lowpass(100.0), fs: 1000.0);
+/// println(sos.shape()); // [2, 6]
+/// ```
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Band {
+    Lowpass(f64),
+    Highpass(f64),
+    Bandpass(f64, f64),
+    Bandstop(f64, f64),
+}
+
+impl Band {
+    /// The edges divided by the Nyquist frequency `fs / 2`, checked.
+    pub(pkg) fn normalized(self, what: str, fs: f64) throws (SignalError) -> (f64, f64) {
+        if !(fs > 0.0) || !fs.is_finite() {
+            throw SignalError::value(f"`{what}` sampling rate fs", f"{fs}", "a finite fs > 0, in the units of the band edges");
+        }
+        let nyq = fs / 2.0;
+        let (lo, hi, two) = match self {
+            Lowpass(f) => (f, f, false),
+            Highpass(f) => (f, f, false),
+            Bandpass(a, b) => (a, b, true),
+            Bandstop(a, b) => (a, b, true),
+        };
+        for f in [lo, hi] {
+            if !(f > 0.0 && f < nyq) {
+                let hint = if fs == 2.0 && f >= 1.0 { " (edges are in units of fs; pass `fs:` with your sampling rate)" } else { "" };
+                throw SignalError::cutoff(f"`{what}` band edge", f, f"0 < edge < fs / 2 = {nyq}{hint}");
+            }
+        }
+        if two && !(lo < hi) {
+            throw SignalError::cutoff(f"`{what}` band low edge", lo, f"below the high edge {hi} (write the band as (low, high))");
+        }
+        (lo / nyq, hi / nyq)
+    }
+}

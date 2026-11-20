@@ -1,0 +1,101 @@
+// Bluestein's chirp-z FFT (Bluestein 1970; Rabiner, Schafer and Rader
+// 1969) for lengths with a prime factor above `MAX_RADIX`:
+// X_k = w_k sum_j (x_j w_j) conj(w_(k-j)), w_j = exp(-i pi j^2 / n), a
+// circular convolution done by a power-of-two FFT of length m >= 2n - 1.
+// Three FFTs of length m, so a few times slower than a smooth length
+// of the same size; error about eps log2(m).
+
+use pkg::fft::stockham::{Stockham, factor};
+
+pub(pkg) struct Bluestein {
+    n: usize;
+    m: usize;
+    inner: Stockham;
+    // Chirp w_j, j < n.
+    wr: List<f64>;
+    wi: List<f64>;
+    // FFT of the conjugate chirp laid out circularly, scaled by 1 / m.
+    br: List<f64>;
+    bi: List<f64>;
+    // Scratch of length m.
+    ar: List<f64>;
+    ai: List<f64>;
+}
+
+impl Bluestein {
+    pub(pkg) fn new(n: usize) -> Bluestein {
+        let m: usize = 1;
+        while m < 2 * n - 1 { m *= 2; }
+        let inner = Stockham::new(m, factor(m) ?? []);
+        let wr = List::filled(n, 0.0);
+        let wi = List::filled(n, 0.0);
+        // j^2 mod 2n, stepped so it never overflows.
+        let two_n = 2 * n;
+        let jj: usize = 0;
+        for j in 0..n {
+            let t = f64::PI * (jj as f64) / (n as f64);
+            wr[j] = t.cos();
+            wi[j] = -t.sin();
+            jj = (jj + 2 * j + 1) % two_n;
+        }
+        let br = List::filled(m, 0.0);
+        let bi = List::filled(m, 0.0);
+        br[0] = wr[0];
+        bi[0] = -wi[0];
+        for j in 1..n {
+            br[j] = wr[j];
+            bi[j] = -wi[j];
+            br[m - j] = wr[j];
+            bi[m - j] = -wi[j];
+        }
+        inner.run(br, bi);
+        let s = 1.0 / (m as f64);
+        for j in 0..m {
+            br[j] *= s;
+            bi[j] *= s;
+        }
+        Bluestein {
+            n: n,
+            m: m,
+            inner: inner,
+            wr: wr,
+            wi: wi,
+            br: br,
+            bi: bi,
+            ar: List::filled(m, 0.0),
+            ai: List::filled(m, 0.0),
+        }
+    }
+
+    /// The forward transform of `(xr, xi)` in place.
+    pub(pkg) fn run(self, xr: List<f64>, xi: List<f64>) {
+        let n = self.n;
+        let m = self.m;
+        let ar = self.ar;
+        let ai = self.ai;
+        let wr = self.wr;
+        let wi = self.wi;
+        for j in 0..n {
+            ar[j] = xr[j] * wr[j] - xi[j] * wi[j];
+            ai[j] = xr[j] * wi[j] + xi[j] * wr[j];
+        }
+        for j in n..m {
+            ar[j] = 0.0;
+            ai[j] = 0.0;
+        }
+        self.inner.run(ar, ai);
+        let br = self.br;
+        let bi = self.bi;
+        for j in 0..m {
+            let t = ar[j] * br[j] - ai[j] * bi[j];
+            ai[j] = ar[j] * bi[j] + ai[j] * br[j];
+            ar[j] = t;
+        }
+        // Inverse by swapping the parts (the 1 / m is in b).
+        self.inner.run(ai, ar);
+        for k in 0..n {
+            xr[k] = ar[k] * wr[k] - ai[k] * wi[k];
+            xi[k] = ar[k] * wi[k] + ai[k] * wr[k];
+        }
+    }
+}

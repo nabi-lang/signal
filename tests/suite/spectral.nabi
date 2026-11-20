@@ -1,0 +1,138 @@
+// Spectral estimation: Parseval for the periodogram, noise and tone
+// levels for Welch, STFT round trips, the analytic signal, peaks.
+
+use pkg::filter::Detrend;
+use pkg::peaks::find_peaks;
+use pkg::spectral::{welch, periodogram, stft, istft, spectrogram, hilbert, envelope, Scaling};
+use pkg::tests::suite::{expect, close, noise, fails};
+use pkg::window::Window;
+use core::array::{Array, Vector};
+
+#[test]
+fn periodogram_parseval() {
+    for n in [64usize, 101, 1000] {
+        let x = noise(n, n as u64);
+        let fs = 50.0;
+        let s = try! periodogram(x, fs: fs, detrend: none);
+        let p = s.p.to_list();
+        let f = s.f.to_list();
+        expect(p.len() == n / 2 + 1, "bins");
+        close(f[1], fs / (n as f64), 1e-12, "bin spacing");
+        // Integral of the density = mean square.
+        let total = p.sum() * fs / (n as f64);
+        let ms = 0.0;
+        for v in x { ms += v * v; }
+        close(total, ms / (n as f64), 1e-12, f"parseval n={n}");
+    }
+}
+
+#[test]
+fn welch_levels() {
+    // White noise uniform in [-1, 1): variance 1/3, one-sided density 2/3 / fs.
+    let fs = 10.0;
+    let x = noise(1 << 16, 77);
+    let s = try! welch(x, fs: fs, nperseg: 512);
+    let p = s.p.to_list();
+    let mean = 0.0;
+    for k in 1..p.len() - 1 { mean += p[k]; }
+    mean /= (p.len() - 2) as f64;
+    close(mean, 2.0 / 3.0 / fs, 0.02 * 2.0 / 3.0 / fs, "white noise level");
+    // A tone on a bin: amplitude A reads A^2 / 2 with boxcar spectrum scaling.
+    let n: usize = 4096;
+    let tone = List::from_fn(n, |t| 3.0 * (2.0 * f64::PI * 16.0 * (t as f64) / 256.0).sin());
+    let s = try! welch(tone, nperseg: 256, window: Window::Boxcar, scaling: Scaling::Spectrum);
+    close(s.p.to_list()[16], 4.5, 1e-10, "tone power");
+    close(s.peak(), 16.0 / 256.0, 1e-15, "tone frequency");
+    // Hann window keeps the tone's frequency.
+    let h = try! welch(tone, nperseg: 256);
+    close(h.peak(), 16.0 / 256.0, 1e-15, "hann peak");
+    expect(fails(|| try welch(tone, nperseg: 256, noverlap: 256)), "noverlap = nperseg throws");
+    expect(fails(|| try welch(tone, fs: 0.0)), "fs 0 throws");
+}
+
+#[test]
+fn stft_round_trip() {
+    for (n, seg) in [(1000usize, 64usize), (513, 128), (300, 50)] {
+        let x = noise(n, n as u64);
+        let s = try! stft(x, nperseg: seg, fs: 8.0);
+        expect(s.z.shape()[0] == seg / 2 + 1, "stft bins");
+        let y = (try! istft(s.z, nperseg: seg, fs: 8.0)).to_list();
+        expect(y.len() >= n, "covers the signal");
+        for i in 0..n {
+            close(y[i], x[i], 1e-12, f"istft n={n} seg={seg} at {i}");
+        }
+        close(s.t.to_list()[1], ((seg - seg / 2) as f64) / 8.0, 1e-15, "segment times");
+    }
+}
+
+#[test]
+fn spectrogram_shape_and_power() {
+    let fs = 1000.0;
+    let n: usize = 4000;
+    // A chirp-free tone switching frequency half way.
+    let x = List::from_fn(n, |t| if t < n / 2 { (2.0 * f64::PI * 100.0 * (t as f64) / fs).sin() } else { (2.0 * f64::PI * 300.0 * (t as f64) / fs).sin() });
+    let s = try! spectrogram(x, fs: fs, nperseg: 200);
+    let sh = s.s.shape();
+    expect(sh[0] == 101, "bins");
+    expect(sh[1] == (n - 200) / (200 - 25) + 1, f"segments {sh:?}");
+    let f = s.f.to_list();
+    // The strongest bin of the first and last segment.
+    let col = |m: usize| -> f64 {
+        let best: usize = 0;
+        for k in 0..sh[0] {
+            if s.s[k, m] > s.s[best, m] { best = k; }
+        }
+        f[best]
+    };
+    close(col(0), 100.0, 1e-9, "first half tone");
+    close(col(sh[1] - 1), 300.0, 1e-9, "second half tone");
+}
+
+#[test]
+fn analytic_signal() {
+    let n: usize = 256;
+    let x = List::from_fn(n, |t| (2.0 * f64::PI * 5.0 * (t as f64) / 256.0).cos());
+    let z = (try! hilbert(x)).to_list();
+    for t in 0..n {
+        close(z[t].re, x[t], 1e-13, "real part is x");
+        close(z[t].im, (2.0 * f64::PI * 5.0 * (t as f64) / 256.0).sin(), 1e-13, "imag is the Hilbert transform");
+    }
+    // AM envelope.
+    let am = List::from_fn(n, |t| (1.0 + 0.5 * (2.0 * f64::PI * 2.0 * (t as f64) / 256.0).cos()) * (2.0 * f64::PI * 40.0 * (t as f64) / 256.0).cos());
+    let e = (try! envelope(am)).to_list();
+    for t in 0..n {
+        close(e[t], 1.0 + 0.5 * (2.0 * f64::PI * 2.0 * (t as f64) / 256.0).cos(), 1e-12, "envelope");
+    }
+    // Odd length.
+    let z = (try! hilbert([1.0, 2.0, 3.0])).to_list();
+    close(z[1].re, 2.0, 1e-15, "odd real part");
+    expect(fails(|| try hilbert(List::filled(0, 0.0))), "empty throws");
+}
+
+#[test]
+fn peaks() {
+    let x: List<f64> = [0.0, 1.0, 0.0, 2.0, 2.0, 2.0, 0.0, 5.0, 4.0, 5.0, 0.0, 1.0];
+    let p = try! find_peaks(x);
+    expect(p.indices.to_list() == [1, 4, 7, 9], f"plateau midpoint {p.indices:?}");
+    expect(p.heights.to_list() == [1.0, 2.0, 5.0, 5.0], "heights");
+    // An equal neighbour does not end the search: the second 5 reaches
+    // down to 0 on both sides too.
+    expect(p.prominences.to_list() == [1.0, 2.0, 5.0, 5.0], f"prominences {p.prominences:?}");
+    expect(p.left_bases.to_list() == [0, 2, 6, 6], f"left bases {p.left_bases:?}");
+    expect(p.right_bases.to_list() == [2, 6, 10, 10], f"right bases {p.right_bases:?}");
+    expect((try! find_peaks(x, height: 2.0)).indices.to_list() == [4, 7, 9], "height");
+    expect((try! find_peaks(x, prominence: 1.5)).indices.to_list() == [4, 7, 9], "prominence");
+    expect((try! find_peaks(x, prominence: 3.0, height: 4.0)).indices.to_list() == [7, 9], "both");
+    // Distance keeps the higher peak; ties go to the later one by order.
+    expect((try! find_peaks(x, distance: 3)).indices.to_list() == [1, 4, 9], f"distance {(try! find_peaks(x, distance: 3)).indices:?}");
+    expect((try! find_peaks(x, distance: 100)).len() == 1, "one survivor");
+    // Ends and NaN are never peaks.
+    expect((try! find_peaks([3.0, 1.0, 3.0])).len() == 0, "ends");
+    expect((try! find_peaks([0.0, f64::NAN, 0.0, 1.0, 0.0])).indices.to_list() == [3], "nan");
+    expect((try! find_peaks(List::filled(0, 0.0))).len() == 0, "empty");
+    expect(fails(|| try find_peaks(x, distance: 0)), "distance 0 throws");
+    // A noisy sine: one peak per period with distance.
+    let s = List::from_fn(1000, |t| (2.0 * f64::PI * (t as f64) / 100.0).sin() + 0.01 * (((t * 7919) % 13) as f64 - 6.0));
+    let pk = try! find_peaks(s, distance: 50, height: 0.5);
+    expect(pk.len() == 10, f"sine peaks {pk.len()}");
+}

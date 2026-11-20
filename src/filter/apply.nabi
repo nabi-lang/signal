@@ -1,0 +1,400 @@
+//! Running a filter over a signal: transposed direct form II for
+//! `b` / `a`, a cascade of such sections for `sos`, and the forward-
+//! backward zero-phase forms with odd extension at both ends and steady-
+//! state initial conditions (Gustafsson's method as SciPy's `filtfilt`
+//! does it with method "pad").
+
+use pkg::SignalError;
+use pkg::conv::{Method, full};
+use pkg::convert::{RealSamples, reals, vector};
+use pkg::filter::poly::roots;
+use core::array::{Array, Matrix, Vector};
+
+// A pole this far outside the unit circle counts as unstable; poles on
+// it (integrators, oscillators) are allowed.
+const UNIT: f64 = 1.0 + 1e-9;
+
+const UNSTABLE_FIX: str = "check that `a` is the denominator, lower the order, or design as second-order sections (`butter` and friends return them) and run `sosfilt`";
+
+/// `b` and `a` divided by `a[0]` and padded to one length, checked.
+fn coeffs(what: str, b: List<f64>, a: List<f64>) throws (SignalError) -> (List<f64>, List<f64>) {
+    if b.len() == 0 {
+        throw SignalError::length(f"`{what}` numerator b length", 0, "at least 1 coefficient");
+    }
+    if a.len() == 0 {
+        throw SignalError::length(f"`{what}` denominator a length", 0, "at least 1 coefficient (`[1.0]` for an FIR filter)");
+    }
+    if a[0] == 0.0 || !a[0].is_finite() {
+        throw SignalError::value(f"`{what}` leading denominator a[0]", f"{a[0]}", "a finite non-zero a[0] (it scales the output)");
+    }
+    for v in b {
+        if !v.is_finite() {
+            throw SignalError::value(f"`{what}` numerator b", f"{v}", "finite coefficients");
+        }
+    }
+    for v in a {
+        if !v.is_finite() {
+            throw SignalError::value(f"`{what}` denominator a", f"{v}", "finite coefficients");
+        }
+    }
+    let n = if b.len() > a.len() { b.len() } else { a.len() };
+    let a0 = a[0];
+    let bn = List::from_fn(n, |i| if i < b.len() { b[i] / a0 } else { 0.0 });
+    let an = List::from_fn(n, |i| if i < a.len() { a[i] / a0 } else { 0.0 });
+    if a.len() > 1 {
+        let worst = 0.0;
+        for r in roots(a) {
+            if r.abs() > worst { worst = r.abs(); }
+        }
+        if worst > UNIT {
+            throw SignalError::Unstable { what: f"`{what}` filter", radius: worst, fix: UNSTABLE_FIX };
+        }
+    }
+    (bn, an)
+}
+
+// Transposed direct form II over `x` from state `z` (changed in place).
+fn df2t(b: List<f64>, a: List<f64>, x: List<f64>, z: List<f64>) -> List<f64> {
+    let n = b.len();
+    let y = List::filled(x.len(), 0.0);
+    if n == 1 {
+        for t in 0..x.len() { y[t] = b[0] * x[t]; }
+        return y;
+    }
+    for t in 0..x.len() {
+        let xt = x[t];
+        let yt = b[0] * xt + z[0];
+        for i in 0..n - 2 {
+            z[i] = b[i + 1] * xt + z[i + 1] - a[i + 1] * yt;
+        }
+        z[n - 2] = b[n - 1] * xt - a[n - 1] * yt;
+        y[t] = yt;
+    }
+    y
+}
+
+/// `x` filtered by `b(z) / a(z)` from rest: `a[0] y[t] = sum b[k]
+/// x[t - k] - sum_(k >= 1) a[k] y[t - k]` (transposed direct form II).
+/// Throws when `a` has a pole outside the unit circle.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 0, 0, 0];
+/// let b: Vector<f64> = [1];
+/// let a: Vector<f64> = [1, -0.5];
+/// println(try signal::filter::lfilter(b, a, x)); // [1.0, 0.5, 0.25, 0.125]
+/// ```
+pub fn lfilter(b: some RealSamples, a: some RealSamples, x: some RealSamples) throws (SignalError) -> Vector<f64> {
+    let (bn, an) = try coeffs("lfilter", b.to_reals(), a.to_reals());
+    let xs = x.to_reals();
+    let fir = true;
+    for k in 1..an.len() {
+        if an[k] != 0.0 { fir = false; }
+    }
+    if fir && bn.len() > 16 && xs.len() > 0 {
+        // From rest an FIR filter is a convolution: let it pick the
+        // fastest method.
+        let y = try full(xs, bn, Method::Auto);
+        y.truncate(xs.len());
+        return vector(y);
+    }
+    vector(df2t(bn, an, xs, List::filled(bn.len() - 1, 0.0)))
+}
+
+/// `lfilter` from the delay state `zi` (`max(len(a), len(b)) - 1`
+/// values, see `lfilter_zi`); also returns the final state, to filter a
+/// long signal block by block.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let b: Vector<f64> = [0.5, 0.5];
+/// let a: Vector<f64> = [1];
+/// let x1: Vector<f64> = [1, 2];
+/// let x2: Vector<f64> = [3, 4];
+/// let zi: Vector<f64> = [0];
+/// let (y1, z) = try signal::filter::lfilter_state(b, a, x1, zi);
+/// let (y2, _) = try signal::filter::lfilter_state(b, a, x2, z);
+/// println(f"{y1} {y2}"); // [0.5, 1.5] [2.5, 3.5]
+/// ```
+pub fn lfilter_state(b: some RealSamples, a: some RealSamples, x: some RealSamples, zi: Vector<f64>) throws (SignalError) -> (Vector<f64>, Vector<f64>) {
+    let (bn, an) = try coeffs("lfilter_state", b.to_reals(), a.to_reals());
+    let z = reals(zi);
+    if z.len() != bn.len() - 1 {
+        throw SignalError::length("`lfilter_state` initial state zi length", z.len(), f"{bn.len() - 1} (max(len(a), len(b)) - 1)");
+    }
+    let y = df2t(bn, an, x.to_reals(), z);
+    (vector(y), vector(z))
+}
+
+fn zi_of(b: List<f64>, a: List<f64>) -> List<f64> {
+    let n = b.len();
+    if n <= 1 { return []; }
+    let sb = 0.0;
+    let sa = 0.0;
+    for i in 0..n {
+        sb += b[i];
+        sa += a[i];
+    }
+    // A pole at z = 1 has no steady state; start from rest.
+    if sa == 0.0 { return List::filled(n - 1, 0.0); }
+    let y = sb / sa;
+    // z_i = sum_(j > i) (b_j - a_j y)
+    let z = List::filled(n - 1, 0.0);
+    let acc = 0.0;
+    let i = n - 1;
+    while i > 0 {
+        acc += b[i] - a[i] * y;
+        z[i - 1] = acc;
+        i -= 1;
+    }
+    z
+}
+
+/// The state that makes `lfilter_state` start in the steady state of a
+/// unit step: scale it by the first sample to start without a
+/// transient.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let b: Vector<f64> = [1];
+/// let a: Vector<f64> = [1, -0.5];
+/// println(try signal::filter::lfilter_zi(b, a)); // [1.0]
+/// ```
+pub fn lfilter_zi(b: some RealSamples, a: some RealSamples) throws (SignalError) -> Vector<f64> {
+    let (bn, an) = try coeffs("lfilter_zi", b.to_reals(), a.to_reals());
+    vector(zi_of(bn, an))
+}
+
+/// The rows of `sos`, each divided by its `a0`, checked for shape and
+/// stability.
+fn sections(what: str, sos: Matrix<f64>) throws (SignalError) -> List<List<f64>> {
+    let s = sos.shape();
+    if s[1] != 6 || s[0] == 0 {
+        throw SignalError::value(f"`{what}` sections shape", f"{s:?}", "[n, 6] with n >= 1, rows [b0, b1, b2, a0, a1, a2] (as `butter` returns)");
+    }
+    let out: List<List<f64>> = List::new();
+    for r in 0..s[0] {
+        let row = List::from_fn(6, |j| sos[r, j]);
+        for v in row {
+            if !v.is_finite() {
+                throw SignalError::value(f"`{what}` section {r}", f"{v}", "finite coefficients");
+            }
+        }
+        let a0 = row[3];
+        if a0 == 0.0 {
+            throw SignalError::value(f"`{what}` section {r} a0", "0", "a non-zero a0 in column 3");
+        }
+        let row = List::from_fn(6, |j| row[j] / a0);
+        // Poles of z^2 + a1 z + a2.
+        let disc = row[4] * row[4] - 4.0 * row[5];
+        let radius = if disc >= 0.0 {
+            let q = -0.5 * (row[4] + row[4].signum() * disc.sqrt());
+            let r1 = q.abs();
+            let r2 = if q != 0.0 { (row[5] / q).abs() } else { 0.0 };
+            r1.max(r2)
+        } else {
+            row[5].abs().sqrt()
+        };
+        if radius > UNIT {
+            throw SignalError::Unstable { what: f"`{what}` section {r}", radius: radius, fix: UNSTABLE_FIX };
+        }
+        out.push(row);
+    }
+    out
+}
+
+// One section over `x` in place from state (z0, z1) in `z[2s..2s+2]`.
+fn biquad(row: List<f64>, x: List<f64>, z: List<f64>, s: usize) {
+    let b0 = row[0];
+    let b1 = row[1];
+    let b2 = row[2];
+    let a1 = row[4];
+    let a2 = row[5];
+    let z0 = z[2 * s];
+    let z1 = z[2 * s + 1];
+    for t in 0..x.len() {
+        let xt = x[t];
+        let yt = b0 * xt + z0;
+        z0 = b1 * xt - a1 * yt + z1;
+        z1 = b2 * xt - a2 * yt;
+        x[t] = yt;
+    }
+    z[2 * s] = z0;
+    z[2 * s + 1] = z1;
+}
+
+fn run_sos(rows: List<List<f64>>, x: List<f64>, z: List<f64>) -> List<f64> {
+    let y = x.clone();
+    for s in 0..rows.len() {
+        biquad(rows[s], y, z, s);
+    }
+    y
+}
+
+/// `x` filtered by the cascade of second-order sections `sos` (rows
+/// `[b0, b1, b2, a0, a1, a2]`), from rest. The way to run an IIR filter
+/// of any order without losing accuracy.
+///
+/// ```nabi
+/// use signal::filter::{Band, butter, sosfilt};
+/// use core::array::{Array, Vector};
+///
+/// let sos = try butter(4, Band::Lowpass(0.1));
+/// let step: Vector<f64> = Array::full([200], 1.0);
+/// let y = try sosfilt(sos, step);
+/// println(y[199]); // 1.0 (to 1e-6)
+/// ```
+pub fn sosfilt(sos: Matrix<f64>, x: some RealSamples) throws (SignalError) -> Vector<f64> {
+    let rows = try sections("sosfilt", sos);
+    vector(run_sos(rows, x.to_reals(), List::filled(2 * rows.len(), 0.0)))
+}
+
+/// `sosfilt` from the state `zi` (a `[n, 2]` matrix, see
+/// `sosfilt_zi`); also returns the final state.
+///
+/// ```nabi
+/// use signal::filter::{Band, butter, sosfilt_state, sosfilt_zi};
+/// use core::array::{Array, Vector};
+///
+/// let sos = try butter(2, Band::Lowpass(0.2));
+/// let x: Vector<f64> = Array::full([5], 3.0);
+/// let zi = try sosfilt_zi(sos);
+/// let (y, _) = try sosfilt_state(sos, x, zi .* 3.0);
+/// println(y[0]); // 3.0 (to rounding): no transient
+/// ```
+pub fn sosfilt_state(sos: Matrix<f64>, x: some RealSamples, zi: Matrix<f64>) throws (SignalError) -> (Vector<f64>, Matrix<f64>) {
+    let rows = try sections("sosfilt_state", sos);
+    let zs = zi.shape();
+    if zs[0] != rows.len() || zs[1] != 2 {
+        throw SignalError::value("`sosfilt_state` initial state zi shape", f"{zs:?}", f"[{rows.len()}, 2], one row per section");
+    }
+    let z = reals(zi);
+    let y = run_sos(rows, x.to_reals(), z);
+    (vector(y), Array::view_list(z, [rows.len(), 2]))
+}
+
+fn sos_zi(rows: List<List<f64>>) -> List<f64> {
+    let z = List::filled(2 * rows.len(), 0.0);
+    let scale = 1.0;
+    for s in 0..rows.len() {
+        let r = rows[s];
+        let b = [r[0], r[1], r[2]];
+        let a = [r[3], r[4], r[5]];
+        let zs = zi_of(b, a);
+        z[2 * s] = scale * zs[0];
+        z[2 * s + 1] = scale * zs[1];
+        let sa = a[0] + a[1] + a[2];
+        if sa != 0.0 { scale *= (b[0] + b[1] + b[2]) / sa; }
+    }
+    z
+}
+
+/// The `[n, 2]` state that starts `sosfilt_state` in the steady state
+/// of a unit step.
+///
+/// ```nabi
+/// use signal::filter::{Band, butter, sosfilt_zi};
+///
+/// println(try sosfilt_zi(try butter(4, Band::Lowpass(0.3))).shape()); // [2, 2]
+/// ```
+pub fn sosfilt_zi(sos: Matrix<f64>) throws (SignalError) -> Matrix<f64> {
+    let rows = try sections("sosfilt_zi", sos);
+    Array::view_list(sos_zi(rows), [rows.len(), 2])
+}
+
+// `x` with `pad` odd-reflected samples at each end: 2 x[0] - x[pad..1].
+fn odd_ext(x: List<f64>, pad: usize) -> List<f64> {
+    let n = x.len();
+    let out: List<f64> = List::with_capacity(n + 2 * pad);
+    for i in 0..pad {
+        out.push(2.0 * x[0] - x[pad - i]);
+    }
+    for v in x { out.push(v); }
+    for i in 0..pad {
+        out.push(2.0 * x[n - 1] - x[n - 2 - i]);
+    }
+    out
+}
+
+fn padding(what: str, n: usize, pad: usize) throws (SignalError) {
+    if n == 0 {
+        throw SignalError::length(f"`{what}` signal length", 0, "at least 1 sample");
+    }
+    if pad >= n {
+        throw SignalError::length(f"`{what}` signal length", n, f"more than padlen = {pad} (pass a shorter `padlen:`, at most {n - 1}, or a longer signal)");
+    }
+}
+
+fn reversed(x: List<f64>) -> List<f64> {
+    let n = x.len();
+    List::from_fn(n, |i| x[n - 1 - i])
+}
+
+/// `x` filtered forward and then backward: zero phase, the magnitude
+/// response squared, and no delay. The ends are extended by `padlen`
+/// odd-reflected samples (default `3 * max(len(a), len(b))`) and both
+/// passes start from the steady state, so there is no start-up
+/// transient.
+///
+/// ```nabi
+/// use core::array::{Array, Vector};
+///
+/// let b: Vector<f64> = [0.25, 0.5, 0.25];
+/// let a: Vector<f64> = [1];
+/// let x: Vector<f64> = Array::full([20], 2.0);
+/// let y = try signal::filter::filtfilt(b, a, x);
+/// println(y[0]); // 2.0 (to rounding)
+/// ```
+pub fn filtfilt(b: some RealSamples, a: some RealSamples, x: some RealSamples, padlen: usize? = none) throws (SignalError) -> Vector<f64> {
+    let b = b.to_reals();
+    let a = a.to_reals();
+    let (bn, an) = try coeffs("filtfilt", b, a);
+    let x = x.to_reals();
+    let n = if b.len() > a.len() { b.len() } else { a.len() };
+    let pad = padlen ?? 3 * n;
+    try padding("filtfilt", x.len(), pad);
+    let ext = odd_ext(x, pad);
+    let zi = zi_of(bn, an);
+    let z = List::from_fn(zi.len(), |i| zi[i] * ext[0]);
+    let y = df2t(bn, an, ext, z);
+    let y = reversed(y);
+    let z = List::from_fn(zi.len(), |i| zi[i] * y[0]);
+    let y = reversed(df2t(bn, an, y, z));
+    vector(List::from_fn(x.len(), |i| y[pad + i]))
+}
+
+/// `filtfilt` for second-order sections: the zero-phase way to run an
+/// IIR filter of any order. `padlen` defaults to SciPy's
+/// `3 * (2 n + 1 - min(zeros of b2, zeros of a2))` for `n` sections.
+///
+/// ```nabi
+/// use signal::filter::{Band, butter, sosfiltfilt};
+/// use core::array::{Array, Vector};
+///
+/// let sos = try butter(4, Band::Lowpass(0.2));
+/// let x: Vector<f64> = Array::full([50], 1.0);
+/// println(try sosfiltfilt(sos, x)[25]); // 1.0 (to rounding)
+/// ```
+pub fn sosfiltfilt(sos: Matrix<f64>, x: some RealSamples, padlen: usize? = none) throws (SignalError) -> Vector<f64> {
+    let rows = try sections("sosfiltfilt", sos);
+    let x = x.to_reals();
+    let zb = 0;
+    let za = 0;
+    for r in rows {
+        if r[2] == 0.0 { zb += 1; }
+        if r[5] == 0.0 { za += 1; }
+    }
+    let m = if zb < za { zb } else { za };
+    let pad = padlen ?? 3 * (2 * rows.len() + 1 - (m as usize));
+    try padding("sosfiltfilt", x.len(), pad);
+    let ext = odd_ext(x, pad);
+    let zi = sos_zi(rows);
+    let z = List::from_fn(zi.len(), |i| zi[i] * ext[0]);
+    let y = reversed(run_sos(rows, ext, z));
+    let z = List::from_fn(zi.len(), |i| zi[i] * y[0]);
+    let y = reversed(run_sos(rows, y, z));
+    vector(List::from_fn(x.len(), |i| y[pad + i]))
+}

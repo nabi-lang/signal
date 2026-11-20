@@ -1,0 +1,207 @@
+//! Cosine and sine transforms of types II and III by one complex FFT of
+//! the same length (Makhoul 1980, "A fast cosine transform in one and
+//! two dimensions"): the even samples, then the odd ones reversed, then a
+//! quarter-sample twiddle. The sine transforms are cosine transforms of
+//! the sign-alternated or reversed signal. O(n log n), error about
+//! eps log2(n). Unscaled forms and `Norm::Ortho` match SciPy's
+//! `dct` / `dst`.
+
+use pkg::SignalError;
+use pkg::convert::{RealSamples, vector};
+use pkg::fft::plan::{Plan, Norm};
+use pkg::fft::stockham::cis;
+use core::array::Vector;
+
+/// Unscaled DCT-II: y_k = 2 sum_n x_n cos(pi k (2n + 1) / 2N).
+fn dct2(x: List<f64>) throws (SignalError) -> List<f64> {
+    let n = x.len();
+    let vr = List::filled(n, 0.0);
+    let vi = List::filled(n, 0.0);
+    let h = (n + 1) / 2;
+    for k in 0..h {
+        vr[k] = x[2 * k];
+    }
+    for k in 0..n / 2 {
+        vr[n - 1 - k] = x[2 * k + 1];
+    }
+    let p = try Plan::new(n);
+    p.raw(vr, vi);
+    let y = List::filled(n, 0.0);
+    for k in 0..n {
+        // 2 Re(exp(-i pi k / 2N) V_k)
+        let (c, s) = cis(k, 4 * n);
+        y[k] = 2.0 * (c * vr[k] + s * vi[k]);
+    }
+    y
+}
+
+/// The inverse of `dct2`, which is DCT-III / 2N.
+fn dct2_inv(y: List<f64>) throws (SignalError) -> List<f64> {
+    let n = y.len();
+    let vr = List::filled(n, 0.0);
+    let vi = List::filled(n, 0.0);
+    for k in 0..n {
+        // V_k = exp(i pi k / 2N) (y_k - i y_(N-k)) / 2, y_N = 0
+        let ar = 0.5 * y[k];
+        let ai = if k == 0 { 0.0 } else { -0.5 * y[n - k] };
+        let (c, s) = cis(k, 4 * n);
+        vr[k] = c * ar - s * ai;
+        vi[k] = c * ai + s * ar;
+    }
+    let p = try Plan::new(n);
+    p.raw(vi, vr);
+    let f = 1.0 / (n as f64);
+    let x = List::filled(n, 0.0);
+    let h = (n + 1) / 2;
+    for k in 0..h {
+        x[2 * k] = vr[k] * f;
+    }
+    for k in 0..n / 2 {
+        x[2 * k + 1] = vr[n - 1 - k] * f;
+    }
+    x
+}
+
+// Ortho factor of bin k.
+fn ortho(k: usize, n: usize) -> f64 {
+    let nf = n as f64;
+    if k == 0 { (1.0 / (4.0 * nf)).sqrt() } else { (1.0 / (2.0 * nf)).sqrt() }
+}
+
+fn kind_ok(what: str, kind: u8) throws (SignalError) {
+    if kind != 2u8 && kind != 3u8 {
+        throw SignalError::value(f"`{what}` kind", f"{kind}", "2 (DCT-II / DST-II) or 3 (DCT-III / DST-III)");
+    }
+}
+
+fn nonempty(what: str, n: usize) throws (SignalError) {
+    if n == 0 {
+        throw SignalError::length(f"`{what}` length", 0, "at least 1 sample");
+    }
+}
+
+// DCT of `kind`, forward (`inv` false) or its inverse.
+fn cosine(x: List<f64>, kind: u8, norm: Norm, inv: bool) throws (SignalError) -> List<f64> {
+    let n = x.len();
+    let nf = n as f64;
+    // A type-III forward is the type-II inverse, scaled, and back.
+    let two = (kind == 2u8) != inv;
+    if two {
+        // DCT-II (forward of kind 2, inverse of kind 3).
+        let y = try dct2(x);
+        match norm {
+            Ortho => {
+                for k in 0..n { y[k] *= ortho(k, n); }
+            },
+            Backward => if inv { for k in 0..n { y[k] /= 2.0 * nf; } },
+            Forward => if !inv { for k in 0..n { y[k] /= 2.0 * nf; } },
+        }
+        y
+    } else {
+        // DCT-III = 2N dct2_inv.
+        match norm {
+            Ortho => {
+                let z = List::from_fn(n, |k| x[k] / ortho(k, n));
+                try dct2_inv(z)
+            },
+            Backward => {
+                let y = try dct2_inv(x);
+                if !inv { for k in 0..n { y[k] *= 2.0 * nf; } }
+                y
+            },
+            Forward => {
+                let y = try dct2_inv(x);
+                if inv { for k in 0..n { y[k] *= 2.0 * nf; } }
+                y
+            },
+        }
+    }
+}
+
+// DST of `kind` through `cosine`.
+fn sine(x: List<f64>, kind: u8, norm: Norm, inv: bool) throws (SignalError) -> List<f64> {
+    let n = x.len();
+    let two = (kind == 2u8) != inv;
+    if two {
+        // DST-II_k = DCT-II((-1)^j x_j)_(N-1-k)
+        let s = List::from_fn(n, |j| if j % 2 == 0 { x[j] } else { -x[j] });
+        let c = try cosine(s, kind, norm, inv);
+        List::from_fn(n, |k| c[n - 1 - k])
+    } else {
+        // DST-III_k = (-1)^k DCT-III(reversed x)_k
+        let r = List::from_fn(n, |j| x[n - 1 - j]);
+        let c = try cosine(r, kind, norm, inv);
+        List::from_fn(n, |k| if k % 2 == 0 { c[k] } else { -c[k] })
+    }
+}
+
+/// The discrete cosine transform of `kind` 2 (the default, "the DCT")
+/// or 3 (its inverse up to scale). Unscaled (`Norm::Backward`):
+/// DCT-II `y_k = 2 sum_n x_n cos(pi k (2n + 1) / 2N)`, DCT-III
+/// `y_k = x_0 + 2 sum_(n>=1) x_n cos(pi n (2k + 1) / 2N)`; `Norm::Ortho`
+/// makes both orthonormal. As SciPy's `dct`.
+///
+/// ```nabi
+/// use signal::fft::{dct, Norm};
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 1, 1, 1];
+/// println(try dct(x)); // [8.0, 0.0, 0.0, 0.0] (to rounding)
+/// println(try dct(x, norm: Norm::Ortho)); // [2.0, 0.0, 0.0, 0.0]
+/// ```
+pub fn dct(x: some RealSamples, kind: u8 = 2, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<f64> {
+    let xs = x.to_reals();
+    try kind_ok("dct", kind);
+    try nonempty("dct", xs.len());
+    vector(try cosine(xs, kind, norm, false))
+}
+
+/// The inverse of `dct` with the same `kind` and `norm`:
+/// `idct(dct(x))` is `x`.
+///
+/// ```nabi
+/// use signal::fft::{dct, idct};
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [4, 3, 5, 10];
+/// println(try idct(try dct(x))); // [4.0, 3.0, 5.0, 10.0] (to rounding)
+/// ```
+pub fn idct(x: some RealSamples, kind: u8 = 2, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<f64> {
+    let xs = x.to_reals();
+    try kind_ok("idct", kind);
+    try nonempty("idct", xs.len());
+    vector(try cosine(xs, kind, norm, true))
+}
+
+/// The discrete sine transform of `kind` 2 or 3. Unscaled DST-II:
+/// `y_k = 2 sum_n x_n sin(pi (k + 1) (2n + 1) / 2N)`. As SciPy's `dst`.
+///
+/// ```nabi
+/// use signal::fft::dst;
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 0];
+/// println(try dst(x)); // [1.414.., 2.0]
+/// ```
+pub fn dst(x: some RealSamples, kind: u8 = 2, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<f64> {
+    let xs = x.to_reals();
+    try kind_ok("dst", kind);
+    try nonempty("dst", xs.len());
+    vector(try sine(xs, kind, norm, false))
+}
+
+/// The inverse of `dst` with the same `kind` and `norm`.
+///
+/// ```nabi
+/// use signal::fft::{dst, idst};
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 2, 3];
+/// println(try idst(try dst(x))); // [1.0, 2.0, 3.0] (to rounding)
+/// ```
+pub fn idst(x: some RealSamples, kind: u8 = 2, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<f64> {
+    let xs = x.to_reals();
+    try kind_ok("idst", kind);
+    try nonempty("idst", xs.len());
+    vector(try sine(xs, kind, norm, true))
+}

@@ -1,0 +1,56 @@
+// The one error type of the package: what was wrong and what to write
+// instead.
+
+/// What went wrong in a `signal` call. Every message names the
+/// argument, the value it got and what to pass instead.
+///
+/// ```nabi
+/// use signal::SignalError;
+///
+/// try signal::window::kaiser(0, 8.6) catch e: SignalError {
+///     println(e); // `kaiser` length: got 0, need at least 1 (pass `m >= 1`)
+/// };
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub enum SignalError {
+    /// A length, size or count is out of range.
+    Length { what: str; got: usize; need: str; },
+    /// A cutoff or band edge outside `(0, fs/2)`, or edges out of order.
+    Cutoff { what: str; got: f64; need: str; },
+    /// A filter with a pole outside the unit circle: its output grows
+    /// without bound.
+    Unstable { what: str; radius: f64; fix: str; },
+    /// Any other argument with no valid value.
+    Value { what: str; got: str; need: str; },
+}
+
+impl SignalError {
+    /// A bad length: `what` got `got`, `need` says what to pass.
+    pub(pkg) fn length(what: str, got: usize, need: str) -> SignalError {
+        SignalError::Length { what: what, got: got, need: need }
+    }
+
+    /// A bad cutoff frequency.
+    pub(pkg) fn cutoff(what: str, got: f64, need: str) -> SignalError {
+        SignalError::Cutoff { what: what, got: got, need: need }
+    }
+
+    /// Any other bad value.
+    pub(pkg) fn value(what: str, got: str, need: str) -> SignalError {
+        SignalError::Value { what: what, got: got, need: need }
+    }
+}
+
+impl Display for SignalError {
+    fn fmt(self, ref f: Formatter) throws (FmtError) {
+        let s = match self {
+            Length { what, got, need } => f"{what}: got {got}, need {need}",
+            Cutoff { what, got, need } => f"{what}: got {got}, need {need}",
+            Unstable { what, radius, fix } => f"{what} is unstable (a pole at radius {radius}, outside the unit circle): {fix}",
+            Value { what, got, need } => f"{what}: got {got}, need {need}",
+        };
+        try f.write_str(s)
+    }
+}
+
+impl Error for SignalError {}

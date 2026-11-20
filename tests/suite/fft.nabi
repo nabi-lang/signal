@@ -1,0 +1,413 @@
+// FFT: against the O(n^2) DFT, round trips, Parseval, closed forms,
+// real and n-d transforms, DCT / DST, frequencies, edge cases.
+
+use pkg::fft::{dct, idct, dst, idst, fftfreq, rfftfreq, fftshift, ifftshift, next_fast_len};
+use pkg::fft::{fft, ifft, rfft, irfft, fftn, ifftn, fft2, ifft2, rfftn, irfftn, Plan, RealPlan, Norm};
+use pkg::tests::suite::{expect, close, cnoise, noise, slow_dft, cdiff, rdiff, cmax, fails};
+use core::array::{Array, Matrix, Vector};
+use core::num::Complex;
+
+fn lengths() -> List<usize> {
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 25, 27, 30, 31, 32, 49, 59, 60, 61, 64, 67, 97, 100, 101, 121, 127, 128, 210, 243, 256, 257, 343, 360, 509, 1000, 1009]
+}
+
+#[test]
+fn fft_matches_slow_dft() {
+    for n in lengths() {
+        let x = cnoise(n, n as u64);
+        let y = try! fft(x);
+        let r = slow_dft(x, -1.0);
+        let err = cdiff(y, r) / (cmax(r) + 1.0);
+        expect(err < 1e-13, f"fft n={n}: rel err {err}");
+    }
+}
+
+#[test]
+fn ifft_matches_slow_dft() {
+    for n in [3usize, 16, 30, 61, 67, 128, 211] {
+        let x = cnoise(n, 7 + n as u64);
+        let y = try! ifft(x);
+        let r = slow_dft(x, 1.0);
+        let err = cdiff(y, r.map(|z: Complex<f64>| -> Complex<f64> { z / (n as f64) })) / (cmax(r) / (n as f64) + 1e-300);
+        expect(err < 1e-13, f"ifft n={n}: rel err {err}");
+    }
+}
+
+#[test]
+fn round_trip_any_length() {
+    let ns: List<usize> = [1, 2, 7, 64, 97, 625, 1024, 1031, 2310, 4096, 4099, 6561, 10007, 16384, 65536];
+    for n in ns {
+        let x = cnoise(n, 100 + n as u64);
+        let back = try! ifft(try! fft(x));
+        let err = cdiff(back, x);
+        expect(err < 1e-12, f"ifft(fft(x)) n={n}: err {err}");
+    }
+}
+
+#[test]
+fn parseval() {
+    for n in [8usize, 45, 101, 1000, 4097] {
+        let x = cnoise(n, n as u64);
+        let y = try! fft(x);
+        let ex = 0.0;
+        for z in x { ex += z.norm_sqr(); }
+        let ey = 0.0;
+        for z in y { ey += z.norm_sqr(); }
+        close(ey / (n as f64), ex, 1e-12 * ex, f"Parseval n={n}");
+        let yo = try! fft(x, norm: Norm::Ortho);
+        let eo = 0.0;
+        for z in yo { eo += z.norm_sqr(); }
+        close(eo, ex, 1e-12 * ex, f"ortho is unitary n={n}");
+    }
+}
+
+#[test]
+fn impulse_and_constant() {
+    for n in [1usize, 5, 16, 97] {
+        let d: List<f64> = List::from_fn(n, |i| if i == 0 { 1.0 } else { 0.0 });
+        let y = try! fft(d);
+        for z in y {
+            close(z.re, 1.0, 1e-15, "impulse re");
+            close(z.im, 0.0, 1e-15, "impulse im");
+        }
+        // A shifted impulse: X_k = exp(-2 pi i k / n).
+        if n > 1 {
+            let s: List<f64> = List::from_fn(n, |i| if i == 1 { 1.0 } else { 0.0 });
+            let ys = (try! fft(s)).to_list();
+            for k in 0..n {
+                let t = -2.0 * f64::PI * (k as f64) / (n as f64);
+                close(ys[k].re, t.cos(), 1e-14, "shifted impulse re");
+                close(ys[k].im, t.sin(), 1e-14, "shifted impulse im");
+            }
+        }
+        let c: List<f64> = List::filled(n, 3.0);
+        let yc = (try! fft(c)).to_list();
+        close(yc[0].re, 3.0 * (n as f64), 1e-12, "constant DC");
+        for k in 1..n {
+            expect(yc[k].abs() < 1e-12, f"constant n={n} bin {k}");
+        }
+    }
+}
+
+#[test]
+fn sinusoids_land_on_their_bins() {
+    let n: usize = 360;
+    let x: List<f64> = List::from_fn(n, |j| 2.0 * (2.0 * f64::PI * 7.0 * (j as f64) / (n as f64)).cos() + (2.0 * f64::PI * 50.0 * (j as f64) / (n as f64)).sin());
+    let y = (try! fft(x)).to_list();
+    for k in 0..n {
+        let want = if k == 7 || k == n - 7 {
+            Complex { re: 2.0 * (n as f64) / 2.0, im: 0.0 }
+        } else if k == 50 {
+            Complex { re: 0.0, im: -(n as f64) / 2.0 }
+        } else if k == n - 50 {
+            Complex { re: 0.0, im: (n as f64) / 2.0 }
+        } else {
+            Complex { re: 0.0, im: 0.0 }
+        };
+        expect((y[k] - want).abs() < 1e-11, f"bin {k}: {y[k]} vs {want}");
+    }
+}
+
+#[test]
+fn gaussian_is_its_own_transform() {
+    // exp(-pi j^2 / n) (periodized) is an eigenvector: X = sqrt(n) x.
+    for n in [64usize, 100, 257] {
+        let g: List<f64> = List::from_fn(n, |j| {
+            let d = if j <= n / 2 { j as f64 } else { (n - j) as f64 };
+            (-f64::PI * d * d / (n as f64)).exp()
+        });
+        let y = (try! fft(g)).to_list();
+        let s = (n as f64).sqrt();
+        for k in 0..n {
+            close(y[k].re, s * g[k], 1e-12, f"gaussian n={n} k={k}");
+            close(y[k].im, 0.0, 1e-12, f"gaussian im n={n} k={k}");
+        }
+    }
+}
+
+#[test]
+fn norms_scale_as_documented() {
+    let x = cnoise(12, 3);
+    let b = try! fft(x);
+    let f = try! fft(x, norm: Norm::Forward);
+    let o = try! fft(x, norm: Norm::Ortho);
+    let bl = b.to_list();
+    let fl = f.to_list();
+    let ol = o.to_list();
+    for k in 0..12usize {
+        expect((fl[k] * 12.0 - bl[k]).abs() < 1e-13, "forward norm");
+        expect((ol[k] * 12.0f64.sqrt() - bl[k]).abs() < 1e-13, "ortho norm");
+    }
+    for norm in [Norm::Backward, Norm::Ortho, Norm::Forward] {
+        let back = try! ifft(try! fft(x, norm: norm), norm: norm);
+        expect(cdiff(back, x) < 1e-14, f"round trip {norm:?}");
+    }
+}
+
+#[test]
+fn pad_and_truncate() {
+    let x: List<f64> = [1.0, 2.0, 3.0];
+    let y = try! fft(x, n: 5);
+    let r = slow_dft(Array::from_list([Complex { re: 1.0, im: 0.0 }, Complex { re: 2.0, im: 0.0 }, Complex { re: 3.0, im: 0.0 }, Complex { re: 0.0, im: 0.0 }, Complex { re: 0.0, im: 0.0 }], [5]), -1.0);
+    expect(cdiff(y, r) < 1e-14, "zero padding");
+    let t = try! fft(x, n: 2);
+    let tl = t.to_list();
+    close(tl[0].re, 3.0, 1e-15, "truncate dc");
+    close(tl[1].re, -1.0, 1e-15, "truncate bin 1");
+}
+
+#[test]
+fn plan_reuse_and_split() {
+    let p = try! Plan::new(97);
+    expect(p.len() == 97, "len");
+    expect(p.is_bluestein(), "97 needs Bluestein");
+    expect(!(try! Plan::new(59 * 32)).is_bluestein(), "59 is a direct radix");
+    expect((try! Plan::new(2 * 67)).is_bluestein(), "67 needs Bluestein");
+    for seed in 0..5u64 {
+        let x = cnoise(97, seed);
+        let a = try! p.forward(x);
+        let b = try! fft(x);
+        expect(cdiff(a, b) < 1e-15, "plan = fft");
+        expect(cdiff(try! p.inverse(a), x) < 1e-14, "plan inverse");
+    }
+    let re = noise(97, 1);
+    let im = noise(97, 2);
+    expect(fails(|| try p.forward_split(re, [1.0])), "length mismatch throws");
+}
+
+#[test]
+fn real_fft_matches_complex() {
+    for n in [1usize, 2, 3, 4, 5, 8, 9, 30, 31, 64, 97, 100, 101, 1000, 1009] {
+        let x = noise(n, n as u64);
+        let r = (try! rfft(x)).to_list();
+        let c = (try! fft(x)).to_list();
+        expect(r.len() == n / 2 + 1, f"rfft bins n={n}");
+        for k in 0..r.len() {
+            expect((r[k] - c[k]).abs() < 1e-12, f"rfft n={n} bin {k}");
+        }
+        let back = try! irfft(try! rfft(x), n: n);
+        expect(rdiff(back, Array::from_list(x, [n])) < 1e-13, f"irfft round trip n={n}");
+        let rp = try! RealPlan::new(n);
+        expect(rp.bins() == n / 2 + 1, "bins");
+        for norm in [Norm::Ortho, Norm::Forward] {
+            let s = try! rp.forward(Array::from_list(x, [n]), norm: norm);
+            expect(rdiff(try! rp.inverse(s, norm: norm), Array::from_list(x, [n])) < 1e-13, f"real plan {norm:?} n={n}");
+        }
+    }
+}
+
+#[test]
+fn irfft_default_length_and_padding() {
+    let x: List<f64> = [1.0, 2.0, 3.0, 4.0];
+    let s = try! rfft(x);
+    expect((try! irfft(s)).len() == 4, "default n = 2 (m - 1)");
+    let up = try! irfft(s, n: 8);
+    expect(up.len() == 8, "padded output");
+    // Nyquist imaginary part is ignored.
+    let s2 = s.copy();
+    s2[2] = Complex { re: s2[2].re, im: 5.0 };
+    expect(rdiff(try! irfft(s2), Array::from_list(x, [4])) < 1e-14, "nyquist imag ignored");
+}
+
+#[test]
+fn nd_transforms() {
+    let x = Array::from_fn([4, 6, 5], |i: [usize; 3]| -> Complex<f64> { Complex { re: (i[0] * 7 + i[1] * 3 + i[2]) as f64 % 5.0, im: (i[2] as f64) - 1.0 } });
+    let y = try! fftn(x);
+    // Against axis by axis.
+    let z = try! fftn(try! fftn(try! fftn(x, axes: [2]), axes: [1]), axes: [0]);
+    let yl = y.to_list();
+    let zl = z.to_list();
+    for i in 0..yl.len() {
+        expect((yl[i] - zl[i]).abs() < 1e-12, "fftn = per axis");
+    }
+    // One line along axis 1 against 1-d fft.
+    let line = Array::from_list(List::from_fn(6, |j| x[2, j, 3]), [6]);
+    let fl = (try! fft(line)).to_list();
+    let ya = try! fftn(x, axes: [1]);
+    for j in 0..6usize {
+        expect((ya[2, j, 3] - fl[j]).abs() < 1e-13, "axis 1 line");
+    }
+    let back = try! ifftn(y);
+    let bl = back.to_list();
+    let xl = x.to_list();
+    for i in 0..xl.len() {
+        expect((bl[i] - xl[i]).abs() < 1e-13, "ifftn round trip");
+    }
+    expect(fails(|| try fftn(x, axes: [3])), "axis past rank throws");
+    let m: Matrix<f64> = [[1, 2, 3], [4, 5, 6]];
+    let f2 = try! fft2(pkg::complex(m));
+    let back2 = pkg::real(try! ifft2(f2));
+    close(back2[1, 2], 6.0, 1e-14, "ifft2");
+    close(f2[0, 0].re, 21.0, 1e-13, "fft2 dc");
+}
+
+#[test]
+fn large_nd_runs_in_parallel() {
+    // Big enough for the worker pool: compare with line-by-line 1-d FFTs.
+    let x = Array::from_fn([96, 400], |i: [usize; 2]| -> Complex<f64> { Complex { re: ((i[0] * 37 + i[1] * 11) % 23) as f64, im: ((i[0] + 3 * i[1]) % 7) as f64 } });
+    let y = try! fftn(x, axes: [0]);
+    for col in [0usize, 7, 399] {
+        let line = Array::from_list(List::from_fn(96, |r| x[r, col]), [96]);
+        let f = (try! fft(line)).to_list();
+        for r in 0..96usize {
+            expect((y[r, col] - f[r]).abs() < 1e-11, f"column {col} row {r}");
+        }
+    }
+    let back = try! ifftn(try! fftn(x));
+    let bl = back.to_list();
+    let xl = x.to_list();
+    for i in 0..xl.len() {
+        expect((bl[i] - xl[i]).abs() < 1e-12, "parallel round trip");
+    }
+}
+
+#[test]
+fn real_nd_transforms() {
+    let x = Array::from_fn([3, 4, 7], |i: [usize; 3]| -> f64 { ((i[0] * 31 + i[1] * 7 + i[2] * 3) % 11) as f64 - 5.0 });
+    let r = try! rfftn(x);
+    expect(r.shape() == [3, 4, 4], f"rfftn shape {r.shape():?}");
+    let full = try! fftn(pkg::complex(x));
+    for a in 0..3usize {
+        for b in 0..4usize {
+            for c in 0..4usize {
+                expect((r[a, b, c] - full[a, b, c]).abs() < 1e-12, "rfftn = fftn half");
+            }
+        }
+    }
+    let back = try! irfftn(r, n: 7);
+    let bl = back.to_list();
+    let xl = x.to_list();
+    for i in 0..xl.len() {
+        close(bl[i], xl[i], 1e-12, "irfftn round trip");
+    }
+}
+
+// The DCT-II / DST-II / type III by their definitions.
+fn slow_cos(x: List<f64>, kind: u8) -> List<f64> {
+    let n = x.len();
+    let nf = n as f64;
+    List::from_fn(n, |k| {
+        let s = 0.0;
+        for j in 0..n {
+            if kind == 2u8 {
+                s += 2.0 * x[j] * (f64::PI * (k as f64) * (2.0 * (j as f64) + 1.0) / (2.0 * nf)).cos();
+            } else if j == 0 {
+                s += x[0];
+            } else {
+                s += 2.0 * x[j] * (f64::PI * (j as f64) * (2.0 * (k as f64) + 1.0) / (2.0 * nf)).cos();
+            }
+        }
+        s
+    })
+}
+
+fn slow_sin(x: List<f64>, kind: u8) -> List<f64> {
+    let n = x.len();
+    let nf = n as f64;
+    List::from_fn(n, |k| {
+        let s = 0.0;
+        for j in 0..n {
+            if kind == 2u8 {
+                s += 2.0 * x[j] * (f64::PI * ((k + 1) as f64) * (2.0 * (j as f64) + 1.0) / (2.0 * nf)).sin();
+            } else if j == n - 1 {
+                s += (if k % 2 == 0 { 1.0 } else { -1.0 }) * x[j];
+            } else {
+                s += 2.0 * x[j] * (f64::PI * ((j + 1) as f64) * (2.0 * (k as f64) + 1.0) / (2.0 * nf)).sin();
+            }
+        }
+        s
+    })
+}
+
+fn ldiff(a: List<f64>, b: List<f64>) -> f64 {
+    let m = 0.0;
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs();
+        if !(d <= m) { m = d; }
+    }
+    m
+}
+
+#[test]
+fn cosine_and_sine_transforms() {
+    for n in [1usize, 2, 3, 4, 5, 8, 13, 16, 31, 64, 67, 100] {
+        let x = noise(n, 40 + n as u64);
+        for kind in [2u8, 3u8] {
+            let c = (try! dct(x, kind: kind)).to_list();
+            expect(ldiff(c, slow_cos(x, kind)) < 1e-12 * (n as f64), f"dct{kind} n={n}");
+            let s = (try! dst(x, kind: kind)).to_list();
+            expect(ldiff(s, slow_sin(x, kind)) < 1e-12 * (n as f64), f"dst{kind} n={n}");
+            for norm in [Norm::Backward, Norm::Ortho, Norm::Forward] {
+                let back = (try! idct(try! dct(x, kind: kind, norm: norm), kind: kind, norm: norm)).to_list();
+                expect(ldiff(back, x) < 1e-13, f"idct(dct) kind {kind} {norm:?} n={n}");
+                let back = (try! idst(try! dst(x, kind: kind, norm: norm), kind: kind, norm: norm)).to_list();
+                expect(ldiff(back, x) < 1e-13, f"idst(dst) kind {kind} {norm:?} n={n}");
+            }
+        }
+        // Ortho DCT-II preserves the norm.
+        let o = (try! dct(x, norm: Norm::Ortho)).to_list();
+        let e1 = 0.0;
+        let e2 = 0.0;
+        for i in 0..n {
+            e1 += x[i] * x[i];
+            e2 += o[i] * o[i];
+        }
+        close(e2, e1, 1e-12, f"ortho dct norm n={n}");
+    }
+    expect(fails(|| try dct([1.0, 2.0], kind: 4u8)), "kind 4 throws");
+}
+
+#[test]
+fn frequencies_and_shifts() {
+    let f = (try! fftfreq(5, d: 0.1)).to_list();
+    let want = [0.0, 2.0, 4.0, -4.0, -2.0];
+    for i in 0..5usize { close(f[i], want[i], 1e-12, "fftfreq odd"); }
+    let f = (try! fftfreq(6)).to_list();
+    let want = [0.0, 1.0 / 6.0, 2.0 / 6.0, -3.0 / 6.0, -2.0 / 6.0, -1.0 / 6.0];
+    for i in 0..6usize { close(f[i], want[i], 1e-15, "fftfreq even"); }
+    let r = (try! rfftfreq(6, d: 0.5)).to_list();
+    expect(r.len() == 4, "rfftfreq len");
+    close(r[3], 1.0, 1e-15, "rfftfreq nyquist");
+    let v: Vector<i64> = [0, 1, 2, -3, -2, -1];
+    expect(fftshift(v).to_list() == [-3, -2, -1, 0, 1, 2], "fftshift even");
+    let w: Vector<i64> = [0, 1, 2, -2, -1];
+    expect(fftshift(w).to_list() == [-2, -1, 0, 1, 2], "fftshift odd");
+    expect(ifftshift(fftshift(w)).to_list() == w.to_list(), "ifftshift odd");
+    let m: Matrix<i64> = [[1, 2], [3, 4]];
+    expect(fftshift(m).to_list() == [4, 3, 2, 1], "2-d shift");
+    expect(fftshift(m, axes: [1]).to_list() == [2, 1, 4, 3], "shift one axis");
+    expect(fails(|| try fftfreq(0)), "fftfreq 0 throws");
+    expect(fails(|| try fftfreq(4, d: 0.0)), "fftfreq d 0 throws");
+    expect(next_fast_len(7) == 8 && next_fast_len(11) == 12 && next_fast_len(1) == 1 && next_fast_len(97) == 100, "next_fast_len");
+}
+
+#[test]
+fn edge_cases() {
+    let empty: List<f64> = [];
+    expect(fails(|| try fft(empty)), "fft of nothing throws");
+    expect(fails(|| try rfft(empty)), "rfft of nothing throws");
+    expect(fails(|| try Plan::new(0)), "plan 0 throws");
+    expect(fails(|| try dct(empty)), "dct of nothing throws");
+    // One sample: the identity.
+    let one = try! fft([5.0]);
+    close(one[0].re, 5.0, 0.0, "n = 1");
+    // NaN stays NaN; inf gives inf / NaN, never a throw.
+    let y = (try! fft([1.0, f64::NAN, 3.0, 4.0])).to_list();
+    expect(y[0].re.is_nan(), "nan propagates");
+    let y = (try! fft([f64::INFINITY, 0.0])).to_list();
+    expect(y[0].re == f64::INFINITY, "inf dc");
+    // Scale invariance at the ends of the exponent range.
+    for s in [1e-300, 1e-150, 1e150, 1e300] {
+        let n: usize = 64;
+        let x = noise(n, 9);
+        let big = List::from_fn(n, |i| x[i] * s);
+        let a = (try! fft(x)).to_list();
+        let b = (try! fft(big)).to_list();
+        for k in 0..n {
+            expect((b[k] / s - a[k]).abs() < 1e-12, f"scale {s} bin {k}");
+        }
+    }
+    // f32 input widens.
+    let x32: Vector<f32> = [1.0f32, 2.0f32, 3.0f32];
+    close((try! fft(x32))[0].re, 6.0, 0.0, "f32 input");
+}

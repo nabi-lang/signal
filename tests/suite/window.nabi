@@ -1,0 +1,87 @@
+// Windows against their closed forms; the Bessel function I0.
+
+use pkg::tests::suite::{expect, close, fails};
+use pkg::window::{Window, get, hann, hamming, blackman, bartlett, kaiser, kaiser_beta, tukey, gaussian, i0e};
+use core::array::Vector;
+
+fn each(w: Vector<f64>, f: fn(f64) -> f64, tol: f64, what: str) {
+    let l = w.to_list();
+    for i in 0..l.len() {
+        close(l[i], f(i as f64), tol, f"{what}[{i}]");
+    }
+}
+
+#[test]
+fn cosine_windows() {
+    for m in [2usize, 3, 7, 16, 51] {
+        let d = (m - 1) as f64;
+        each(try! hann(m), |n| 0.5 - 0.5 * (2.0 * f64::PI * n / d).cos(), 1e-15, f"hann {m}");
+        each(try! hamming(m), |n| 0.54 - 0.46 * (2.0 * f64::PI * n / d).cos(), 1e-15, f"hamming {m}");
+        each(try! blackman(m), |n| 0.42 - 0.5 * (2.0 * f64::PI * n / d).cos() + 0.08 * (4.0 * f64::PI * n / d).cos(), 1e-15, f"blackman {m}");
+        each(try! bartlett(m), |n| 1.0 - (2.0 * n / d - 1.0).abs(), 1e-15, f"bartlett {m}");
+        // Periodic form: the first m points of the m + 1 window.
+        let p = (try! hann(m, sym: false)).to_list();
+        let s = (try! hann(m + 1)).to_list();
+        for i in 0..m { close(p[i], s[i], 1e-15, "periodic hann"); }
+    }
+    expect((try! hann(1)).to_list() == [1.0], "m = 1");
+    let h = (try! hann(4)).to_list();
+    close(h[1], 0.75, 1e-15, "hann(4)[1]");
+}
+
+#[test]
+fn bessel_i0() {
+    // e^-x I0(x) from the power series in 80-digit decimal arithmetic.
+    let table: List<(f64, f64)> = [(0.0, 1.0), (1.0, 0.46575960759364043), (5.0, 0.18354081260932836), (10.0, 0.1278333371634286), (29.0, 0.07440746822222559), (30.0, 0.0731459464822373), (31.0, 0.07194649669698383), (100.0, 0.03994437929909668), (700.0, 0.015081295651531358)];
+    for (x, v) in table {
+        close(i0e(x), v, 2e-15 * v.abs().max(1.0), f"i0e({x})");
+    }
+}
+
+#[test]
+fn kaiser_window() {
+    // beta 0 is boxcar.
+    expect((try! kaiser(6, 0.0)).to_list() == [1.0, 1.0, 1.0, 1.0, 1.0, 1.0], "beta 0");
+    for (m, beta) in [(9usize, 5.0), (16, 8.6), (31, 14.0), (11, 600.0)] {
+        let w = (try! kaiser(m, beta)).to_list();
+        let d = (m - 1) as f64;
+        for i in 0..m {
+            let r = 2.0 * (i as f64) / d - 1.0;
+            let a = beta * (1.0 - r * r).sqrt();
+            let want = i0e(a) / i0e(beta) * (a - beta).exp();
+            close(w[i], want, 1e-14, f"kaiser {m} {beta} [{i}]");
+            close(w[i], w[m - 1 - i], 1e-15, "symmetric");
+        }
+        if m % 2 == 1 { close(w[m / 2], 1.0, 1e-15, "peak 1"); }
+    }
+    close(kaiser_beta(60.0), 0.1102 * 51.3, 1e-12, "kaiser_beta > 50");
+    close(kaiser_beta(30.0), 0.5842 * 9.0 ** 0.4 + 0.07886 * 9.0, 1e-12, "kaiser_beta 21..50");
+    expect(kaiser_beta(10.0) == 0.0, "kaiser_beta < 21");
+    expect(fails(|| try kaiser(5, -1.0)), "negative beta throws");
+    expect(fails(|| try kaiser(5, f64::NAN)), "nan beta throws");
+}
+
+#[test]
+fn tukey_and_gaussian() {
+    each(try! tukey(9, alpha: 1.0), |n| 0.5 - 0.5 * (2.0 * f64::PI * n / 8.0).cos(), 1e-15, "tukey 1 is hann");
+    expect((try! tukey(5, alpha: 0.0)).to_list() == [1.0, 1.0, 1.0, 1.0, 1.0], "tukey 0 is boxcar");
+    let t = (try! tukey(11, alpha: 0.5)).to_list();
+    // Flat middle, tapers of width alpha (m - 1) / 2 = 2.5 samples.
+    close(t[0], 0.0, 1e-15, "tukey edge");
+    for i in 3..8usize { close(t[i], 1.0, 1e-15, f"tukey flat {i}"); }
+    close(t[1], 0.5 * (1.0 + (f64::PI * (-1.0 + 2.0 / 0.5 / 10.0)).cos()), 1e-15, "tukey taper");
+    close(t[1], t[9], 1e-15, "tukey symmetric");
+    each(try! gaussian(7, 1.5), |n| (-0.5 * ((n - 3.0) / 1.5) ** 2.0).exp(), 1e-15, "gaussian");
+    expect(fails(|| try tukey(5, alpha: 1.5)), "alpha > 1 throws");
+    expect(fails(|| try gaussian(5, 0.0)), "std 0 throws");
+}
+
+#[test]
+fn by_name() {
+    expect((try! get(Window::Boxcar, 3)).to_list() == [1.0, 1.0, 1.0], "boxcar");
+    expect((try! get(Window::Hamming, 5)).to_list() == (try! hamming(5)).to_list(), "hamming by name");
+    let c: Vector<f64> = [0.5, 1.0, 0.5];
+    expect((try! get(Window::Custom(c), 3)).to_list() == [0.5, 1.0, 0.5], "custom");
+    expect(fails(|| try get(Window::Custom(c), 4)), "custom length must match");
+    expect(fails(|| try hann(0)), "m = 0 throws");
+}

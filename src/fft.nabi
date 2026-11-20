@@ -1,0 +1,134 @@
+//! Discrete Fourier transforms of any length: complex, real, n-d, the
+//! frequency helpers and the cosine and sine transforms built on them.
+//!
+//! Each function builds a plan for its length on every call. To
+//! transform many signals of one length, make a `Plan` / `RealPlan`
+//! once and call it.
+
+pub mod dct;
+pub mod freq;
+pub mod nd;
+pub mod plan;
+pub mod real;
+
+mod bluestein;
+mod stockham;
+
+pub use dct::{dct, idct, dst, idst};
+pub use freq::{fftfreq, rfftfreq, fftshift, ifftshift};
+pub use nd::{fftn, ifftn, fft2, ifft2, rfftn, irfftn};
+pub use plan::{Plan, Norm, next_fast_len};
+pub use real::RealPlan;
+
+use pkg::SignalError;
+use pkg::convert::{Samples, RealSamples, join, vector, split};
+use core::array::Vector;
+use core::num::Complex;
+
+/// `xs` cut or zero-padded to `n` items.
+pub(pkg) fn fit(xs: List<f64>, n: usize) -> List<f64> {
+    if xs.len() == n { return xs; }
+    let out = List::filled(n, 0.0);
+    let m = if xs.len() < n { xs.len() } else { n };
+    for i in 0..m {
+        out[i] = xs[i];
+    }
+    out
+}
+
+fn length(what: str, given: usize?, have: usize) throws (SignalError) -> usize {
+    let n = given ?? have;
+    if n == 0 {
+        throw SignalError::length(f"`{what}` length", 0, "at least 1 sample (pass a non-empty signal or `n: 1` or more)");
+    }
+    n
+}
+
+/// The DFT `X_k = sum_j x_j exp(-2 pi i j k / n)` of a real or complex
+/// signal, cut or zero-padded to `n` samples when `n` is given. Any
+/// length, O(n log n) (see `Plan`).
+///
+/// ```nabi
+/// use signal::fft::fft;
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 0, 0, 0];
+/// println(signal::real(try fft(x))); // [1.0, 1.0, 1.0, 1.0]
+/// ```
+pub fn fft(x: some Samples, n: usize? = none, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<Complex<f64>> {
+    let (re, im) = x.to_split();
+    let n = try length("fft", n, re.len());
+    let re = fit(re, n);
+    let im = fit(im, n);
+    let p = try Plan::new(n);
+    try p.forward_split(re, im, norm);
+    join(re, im)
+}
+
+/// The inverse DFT `x_j = (1/n) sum_k X_k exp(2 pi i j k / n)` (the
+/// `1/n` under `Norm::Backward`), so `ifft(fft(x))` is `x` to about
+/// `1e-15` relative.
+///
+/// ```nabi
+/// use signal::fft::{fft, ifft};
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 2, 3];
+/// let back = try x |> fft |> ifft;
+/// println(signal::real(back)); // [1.0, 2.0, 3.0] (to rounding)
+/// ```
+pub fn ifft(x: some Samples, n: usize? = none, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<Complex<f64>> {
+    let (re, im) = x.to_split();
+    let n = try length("ifft", n, re.len());
+    let re = fit(re, n);
+    let im = fit(im, n);
+    let p = try Plan::new(n);
+    try p.inverse_split(re, im, norm);
+    join(re, im)
+}
+
+/// Bins `0..=n/2` of the DFT of a real signal: the rest are their
+/// conjugates. About half the work of `fft`.
+///
+/// ```nabi
+/// use signal::fft::rfft;
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 2, 3, 4];
+/// let s = try rfft(x);
+/// println(signal::real(s)); // [10.0, -2.0, -2.0]
+/// println(signal::imag(s)); // [0.0, 2.0, 0.0]
+/// ```
+pub fn rfft(x: some RealSamples, n: usize? = none, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<Complex<f64>> {
+    let xs = x.to_reals();
+    let n = try length("rfft", n, xs.len());
+    let p = try RealPlan::new(n);
+    let (re, im) = try p.forward_split(fit(xs, n), norm);
+    join(re, im)
+}
+
+/// The `n` real samples whose non-negative bins are `x` (as `rfft`
+/// gives them); `n` defaults to `2 * (x.len() - 1)`. Bins past `n / 2`
+/// are dropped and missing ones are zero.
+///
+/// ```nabi
+/// use signal::fft::{rfft, irfft};
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 2, 3, 4, 5];
+/// println(try x |> rfft |> irfft(n: 5)); // [1.0, 2.0, 3.0, 4.0, 5.0]
+/// ```
+pub fn irfft(x: Vector<Complex<f64>>, n: usize? = none, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<f64> {
+    let m = x.len();
+    if m == 0 && n == none {
+        throw SignalError::length("`irfft` bins", 0, "at least 1 (or pass the output length `n:`)");
+    }
+    let n = n ?? 2 * (m - 1);
+    if n == 0 {
+        throw SignalError::length("`irfft` output length", 0, "at least 1 (pass `n:`; one bin gives `n: 1`)");
+    }
+    let (re, im) = split(x);
+    let nb = n / 2 + 1;
+    let p = try RealPlan::new(n);
+    vector(try p.inverse_split(fit(re, nb), fit(im, nb), norm))
+}

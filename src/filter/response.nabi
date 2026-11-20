@@ -1,0 +1,121 @@
+//! Frequency response of a filter on the unit circle, by Horner's rule
+//! at each frequency: O(points * taps), exact to rounding.
+
+use pkg::SignalError;
+use pkg::convert::{RealSamples, vector, join};
+use core::array::{Matrix, Vector};
+use core::num::Complex;
+
+/// A frequency response: `h[k]` is the gain at frequency `w[k]` (in
+/// the units of the `fs` asked for).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Response {
+    pub w: Vector<f64>;
+    pub h: Vector<Complex<f64>>;
+}
+
+impl Response {
+    /// `|h|`, the magnitude.
+    pub fn magnitude(self) -> Vector<f64> { pkg::convert::abs(self.h) }
+
+    /// `20 log10 |h|`, the magnitude in dB.
+    ///
+    /// ```nabi
+    /// use signal::filter::{Band, butter, sosfreqz};
+    ///
+    /// let r = try sosfreqz(try butter(4, Band::Lowpass(0.5)), n: 3);
+    /// println(r.db()[0]); // 0.0 (to rounding): unit gain at DC
+    /// ```
+    pub fn db(self) -> Vector<f64> {
+        self.h.map(|z: Complex<f64>| -> f64 { 20.0 * z.abs().log10() })
+    }
+
+    /// The phase of `h` in radians, in `(-pi, pi]` (not unwrapped).
+    pub fn phase(self) -> Vector<f64> { pkg::convert::angle(self.h) }
+}
+
+fn grid(what: str, n: usize, whole: bool, fs: f64) throws (SignalError) -> List<f64> {
+    if n == 0 {
+        throw SignalError::length(f"`{what}` points n", 0, "at least 1 frequency");
+    }
+    if !(fs > 0.0) || !fs.is_finite() {
+        throw SignalError::value(f"`{what}` sampling rate fs", f"{fs}", "a finite fs > 0 (2 pi gives radians per sample)");
+    }
+    let span = if whole { fs } else { fs / 2.0 };
+    List::from_fn(n, |k| span * (k as f64) / (n as f64))
+}
+
+// b(e^jw) as a polynomial in z^-1: sum b_k z^-k = z^-(m-1) * B(z) with
+// B highest power first, so evaluate at u = e^-jw in reversed order.
+fn at(c: List<f64>, w: f64) -> Complex<f64> {
+    let u = Complex { re: w.cos(), im: -w.sin() };
+    let acc = Complex { re: 0.0, im: 0.0 };
+    let i = c.len();
+    while i > 0 {
+        i -= 1;
+        acc = acc * u + c[i];
+    }
+    acc
+}
+
+/// The response `H(e^jw) = b(e^jw) / a(e^jw)` at `n` frequencies from 0
+/// up to (not including) Nyquist, or the whole circle with `whole`.
+/// `fs` sets the units of `w` (default `2 pi`: radians per sample).
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let b: Vector<f64> = [0.5, 0.5];
+/// let a: Vector<f64> = [1];
+/// let r = try signal::filter::freqz(b, a, n: 2);
+/// println(r.magnitude()); // [1.0, 0.7071..]
+/// ```
+pub fn freqz(b: some RealSamples, a: some RealSamples, n: usize = 512, whole: bool = false, fs: f64 = 2.0 * f64::PI) throws (SignalError) -> Response {
+    let b = b.to_reals();
+    let a = a.to_reals();
+    if b.len() == 0 || a.len() == 0 {
+        throw SignalError::length("`freqz` coefficients length", 0, "at least 1 in b and in a (`[1.0]` for an FIR filter)");
+    }
+    let f = try grid("freqz", n, whole, fs);
+    let hr = List::filled(n, 0.0);
+    let hi = List::filled(n, 0.0);
+    for k in 0..n {
+        let w = 2.0 * f64::PI * f[k] / fs;
+        let h = at(b, w) / at(a, w);
+        hr[k] = h.re;
+        hi[k] = h.im;
+    }
+    Response { w: vector(f), h: join(hr, hi) }
+}
+
+/// `freqz` for second-order sections: the product of the rows'
+/// responses.
+///
+/// ```nabi
+/// use signal::filter::{Band, butter, sosfreqz};
+///
+/// let r = try sosfreqz(try butter(2, Band::Lowpass(100.0), fs: 1000.0), n: 5, fs: 1000.0);
+/// println(r.w); // [0.0, 100.0, 200.0, 300.0, 400.0]
+/// println(r.magnitude()[1]); // 0.7071.. (-3 dB at the cutoff)
+/// ```
+pub fn sosfreqz(sos: Matrix<f64>, n: usize = 512, whole: bool = false, fs: f64 = 2.0 * f64::PI) throws (SignalError) -> Response {
+    let s = sos.shape();
+    if s[1] != 6 || s[0] == 0 {
+        throw SignalError::value("`sosfreqz` sections shape", f"{s:?}", "[n, 6] with n >= 1");
+    }
+    let f = try grid("sosfreqz", n, whole, fs);
+    let hr = List::filled(n, 1.0);
+    let hi = List::filled(n, 0.0);
+    for k in 0..n {
+        let w = 2.0 * f64::PI * f[k] / fs;
+        let h = Complex { re: 1.0, im: 0.0 };
+        for r in 0..s[0] {
+            let b = [sos[r, 0], sos[r, 1], sos[r, 2]];
+            let a = [sos[r, 3], sos[r, 4], sos[r, 5]];
+            h = h * (at(b, w) / at(a, w));
+        }
+        hr[k] = h.re;
+        hi[k] = h.im;
+    }
+    Response { w: vector(f), h: join(hr, hi) }
+}

@@ -1,0 +1,120 @@
+//! Power spectral density by averaged modified periodograms (Welch
+//! 1967): windowed, detrended, overlapping segments, each a real FFT,
+//! their squared magnitudes averaged. Variance falls with the segment
+//! count; resolution is fs / nperseg.
+
+use pkg::SignalError;
+use pkg::convert::{RealSamples, vector};
+use pkg::fft::freq::rfftfreq;
+use pkg::fft::real::RealPlan;
+use pkg::filter::resample::Detrend;
+use pkg::spectral::plan;
+use pkg::window::Window;
+use core::array::Vector;
+
+/// What the estimate is scaled to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Scaling {
+    /// Power per unit frequency (V^2 / Hz): integrates to the variance.
+    Density,
+    /// Power per bin (V^2): a sinusoid of amplitude A on a bin reads A^2 / 2.
+    Spectrum,
+}
+
+/// A one-sided spectrum: `p[k]` is the power at frequency `f[k]`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Spectrum {
+    pub f: Vector<f64>;
+    pub p: Vector<f64>;
+}
+
+impl Spectrum {
+    /// The frequency of the largest bin.
+    ///
+    /// ```nabi
+    /// use core::array::Array;
+    ///
+    /// let x = Array::from_fn([1000], |i: [usize; 1]| -> f64 { (2.0 * f64::PI * 50.0 * (i[0] as f64) / 1000.0).sin() });
+    /// let s = try signal::spectral::welch(x, fs: 1000.0);
+    /// println(s.peak()); // 50.78.. (the nearest bin, 1000 / 256 apart)
+    /// ```
+    pub fn peak(self) -> f64 {
+        let best: usize = 0;
+        for i in 0..self.p.len() {
+            if self.p[i] > self.p[best] { best = i; }
+        }
+        self.f[best]
+    }
+}
+
+pub(pkg) fn estimate(what: str, x: List<f64>, fs: f64, window: Window, nperseg: usize, noverlap: usize?, nfft: usize?, detrend: Detrend?, scaling: Scaling) throws (SignalError) -> Spectrum {
+    if !(fs > 0.0) || !fs.is_finite() {
+        throw SignalError::value(f"`{what}` sampling rate fs", f"{fs}", "a finite fs > 0");
+    }
+    let sp = try plan(what, x.len(), window, nperseg, noverlap, nfft, |m| m / 2);
+    let nseg = sp.count(x.len());
+    let p = try RealPlan::new(sp.nfft);
+    let nb = sp.nfft / 2 + 1;
+    let acc = List::filled(nb, 0.0);
+    for k in 0..nseg {
+        let (re, im) = try sp.spectrum(p, x, k, detrend);
+        for b in 0..nb {
+            acc[b] += re[b] * re[b] + im[b] * im[b];
+        }
+    }
+    let s1 = 0.0;
+    let s2 = 0.0;
+    for w in sp.win {
+        s1 += w;
+        s2 += w * w;
+    }
+    let scale = match scaling {
+        Density => 1.0 / (fs * s2),
+        Spectrum => 1.0 / (s1 * s1),
+    };
+    let scale = scale / (nseg as f64);
+    // One-sided: double every bin but DC and (even nfft) Nyquist.
+    let last = if sp.nfft % 2 == 0 { nb - 1 } else { nb };
+    for b in 0..nb {
+        acc[b] *= scale;
+        if b > 0 && b < last { acc[b] *= 2.0; }
+    }
+    Spectrum { f: try rfftfreq(sp.nfft, d: 1.0 / fs), p: vector(acc) }
+}
+
+/// Welch's power spectral density estimate of `x` sampled at `fs`:
+/// segments of `nperseg` samples (256 by default, at most the signal
+/// length), overlapping by `noverlap` (half by default), each detrended
+/// (`Detrend::Constant` by default, `none` for no detrending), windowed
+/// (periodic Hann by default) and zero-padded to `nfft`. As SciPy's
+/// `welch`.
+///
+/// ```nabi
+/// use core::array::Array;
+/// use signal::spectral::{welch, Scaling};
+///
+/// let x = Array::from_fn([4096], |i: [usize; 1]| -> f64 { 2.0 * (f64::PI * (i[0] as f64) / 4.0).sin() });
+/// let s = try welch(x, fs: 8.0, nperseg: 64, scaling: Scaling::Spectrum);
+/// println(s.peak()); // 1.0
+/// ```
+pub fn welch(x: some RealSamples, fs: f64 = 1.0, window: Window = Window::Hann, nperseg: usize = 256, noverlap: usize? = none, nfft: usize? = none, detrend: Detrend? = Detrend::Constant, scaling: Scaling = Scaling::Density) throws (SignalError) -> Spectrum {
+    try estimate("welch", x.to_reals(), fs, window, nperseg, noverlap, nfft, detrend, scaling)
+}
+
+/// The periodogram of `x`: one segment, the whole signal, no window by
+/// default. Its bins are noisy (each is chi-squared with 2 degrees of
+/// freedom); `welch` trades resolution for variance.
+///
+/// ```nabi
+/// use core::array::Vector;
+/// use signal::spectral::{periodogram, Scaling};
+///
+/// let x: Vector<f64> = [1, -1, 1, -1];
+/// let s = try periodogram(x, scaling: Scaling::Spectrum);
+/// println(s.p); // [0.0, 0.0, 1.0]
+/// ```
+pub fn periodogram(x: some RealSamples, fs: f64 = 1.0, window: Window = Window::Boxcar, nfft: usize? = none, detrend: Detrend? = Detrend::Constant, scaling: Scaling = Scaling::Density) throws (SignalError) -> Spectrum {
+    let xs = x.to_reals();
+    let n = xs.len();
+    try estimate("periodogram", xs, fs, window, if n == 0 { 1 } else { n }, 0, nfft, detrend, scaling)
+}

@@ -1,0 +1,54 @@
+//! The analytic signal by the FFT (Marple 1999, "Computing the
+//! discrete-time analytic signal via FFT"): keep DC and Nyquist, double
+//! the positive frequencies, drop the negative ones.
+
+use pkg::SignalError;
+use pkg::convert::{RealSamples, join};
+use pkg::fft::fit;
+use pkg::fft::plan::Plan;
+use core::array::Vector;
+use core::num::Complex;
+
+/// The analytic signal `x + i H(x)` of a real `x` (`H` the Hilbert
+/// transform), zero-padded or cut to `n` samples when given. As SciPy's
+/// `hilbert`: its real part is `x`, its modulus the envelope.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 0, -1, 0];
+/// let z = try signal::spectral::hilbert(x);
+/// println(signal::imag(z)); // [0.0, 1.0, 0.0, -1.0]
+/// ```
+pub fn hilbert(x: some RealSamples, n: usize? = none) throws (SignalError) -> Vector<Complex<f64>> {
+    let xs = x.to_reals();
+    let n = n ?? xs.len();
+    if n == 0 {
+        throw SignalError::length("`hilbert` length", 0, "at least 1 sample");
+    }
+    let re = fit(xs, n);
+    let im = List::filled(n, 0.0);
+    let p = try Plan::new(n);
+    try p.forward_split(re, im);
+    // Weights 1, 2 .. 2, (1), 0 .. 0.
+    let h = (n + 1) / 2;
+    for k in 1..n {
+        let w = if k < h { 2.0 } else if n % 2 == 0 && k == n / 2 { 1.0 } else { 0.0 };
+        re[k] *= w;
+        im[k] *= w;
+    }
+    try p.inverse_split(re, im);
+    join(re, im)
+}
+
+/// The amplitude envelope `|hilbert(x)|`.
+///
+/// ```nabi
+/// use core::array::Array;
+///
+/// let x = Array::from_fn([64], |i: [usize; 1]| -> f64 { 3.0 * (f64::PI * (i[0] as f64) / 4.0).cos() });
+/// println(try signal::spectral::envelope(x)[10]); // 3.0 (to rounding)
+/// ```
+pub fn envelope(x: some RealSamples, n: usize? = none) throws (SignalError) -> Vector<f64> {
+    pkg::convert::abs(try hilbert(x, n))
+}

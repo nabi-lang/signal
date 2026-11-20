@@ -1,0 +1,55 @@
+// Convolution throughput, direct and FFT, and filtering.
+
+use pkg::conv::{convolve, Method};
+use pkg::filter::{Band, butter, sosfilt, lfilter, firwin};
+use core::bench::Bench;
+use core::hint::black_box;
+use std::random::{Rng, Xoshiro256PlusPlus};
+
+fn noise(n: usize, seed: u64) -> List<f64> {
+    let g = Xoshiro256PlusPlus::seed(seed);
+    List::from_fn(n, [ref g] |_| g.uniform(-1.0, 1.0))
+}
+
+// One million samples with a 4097-tap kernel: the FFT path.
+#[bench]
+fn convolve_1m_by_4097(b: Bench) {
+    let x = noise(1 << 20, 1);
+    let h = noise(4097, 2);
+    b.set_items((1 << 20) as i64);
+    b.iter(|| try! convolve(black_box(x), black_box(h)));
+}
+
+// The same by the direct sum, split over the workers.
+#[bench]
+fn convolve_1m_by_63_direct(b: Bench) {
+    let x = noise(1 << 20, 1);
+    let h = noise(63, 2);
+    b.set_items((1 << 20) as i64);
+    b.iter(|| try! convolve(black_box(x), black_box(h), method: Method::Direct));
+}
+
+#[bench]
+fn convolve_65536_by_65536(b: Bench) {
+    let x = noise(1 << 16, 3);
+    let h = noise(1 << 16, 4);
+    b.set_items((1 << 17) as i64);
+    b.iter(|| try! convolve(black_box(x), black_box(h)));
+}
+
+#[bench]
+fn sosfilt_butter8_1m(b: Bench) {
+    let x = noise(1 << 20, 5);
+    let sos = try! butter(8, Band::Lowpass(0.2));
+    b.set_items((1 << 20) as i64);
+    b.iter(|| try! sosfilt(black_box(sos), black_box(x)));
+}
+
+#[bench]
+fn lfilter_fir101_1m(b: Bench) {
+    let x = noise(1 << 20, 6);
+    let h = try! firwin(101, Band::Lowpass(0.2));
+    let a: List<f64> = [1.0];
+    b.set_items((1 << 20) as i64);
+    b.iter(|| try! lfilter(black_box(h), a, black_box(x)));
+}

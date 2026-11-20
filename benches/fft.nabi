@@ -1,0 +1,61 @@
+// FFT throughput: complex power-of-two, smooth, prime and real lengths.
+
+use pkg::fft::{Plan, RealPlan};
+use core::bench::Bench;
+use core::hint::black_box;
+use std::random::{Rng, Xoshiro256PlusPlus};
+
+fn noise(n: usize) -> List<f64> {
+    let g = Xoshiro256PlusPlus::seed(1);
+    List::from_fn(n, [ref g] |_| g.uniform(-1.0, 1.0))
+}
+
+fn complex_plan(b: Bench, n: usize) {
+    let p = try! Plan::new(n);
+    let re = noise(n);
+    let im = noise(n);
+    b.set_items(n as i64);
+    b.iter(|| try! p.forward_split(black_box(re), black_box(im)));
+}
+
+#[bench]
+fn fft_1024(b: Bench) { complex_plan(b, 1 << 10); }
+
+#[bench]
+fn fft_65536(b: Bench) { complex_plan(b, 1 << 16); }
+
+#[bench]
+fn fft_1048576(b: Bench) { complex_plan(b, 1 << 20); }
+
+#[bench]
+fn fft_1000(b: Bench) { complex_plan(b, 1000); }
+
+// A prime: Bluestein over 2^17.
+#[bench]
+fn fft_65537(b: Bench) { complex_plan(b, 65537); }
+
+#[bench]
+fn rfft_65536(b: Bench) {
+    let n: usize = 1 << 16;
+    let p = try! RealPlan::new(n);
+    let x = noise(n);
+    b.set_items(n as i64);
+    b.iter(|| try! p.forward_split(black_box(x)));
+}
+
+#[bench]
+fn fft_call_65536(b: Bench) {
+    let n: usize = 1 << 16;
+    let x = core::array::Array::from_list(noise(n), [n]);
+    b.set_items(n as i64);
+    b.iter(|| try! pkg::fft::fft(black_box(x)));
+}
+
+#[bench]
+fn fft2_1024x1024(b: Bench) {
+    let n: usize = 1024;
+    let x = core::array::Array::from_list(noise(n * n), [n, n]);
+    let c = pkg::complex(x);
+    b.set_items((n * n) as i64);
+    b.iter(|| try! pkg::fft::fft2(black_box(c)));
+}

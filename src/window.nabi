@@ -1,0 +1,247 @@
+//! Window functions, as SciPy's `scipy.signal.windows`: symmetric by
+//! default (for filter design); `sym: false` gives the periodic form
+//! (for spectral analysis), the first `m` points of the `m + 1` window.
+
+use pkg::SignalError;
+use core::array::{Array, Vector};
+
+/// A window by name, for the functions that take one (`firwin`,
+/// `welch`, `stft`, ...). `Custom` passes your own coefficients, which
+/// must have the length the function needs.
+///
+/// ```nabi
+/// use signal::window::{Window, get};
+///
+/// let w = try get(Window::Kaiser(8.6), 5);
+/// println(w.len()); // 5
+/// ```
+#[derive(Clone, PartialEq, Debug)]
+pub enum Window {
+    /// All ones (no window).
+    Boxcar,
+    Hann,
+    Hamming,
+    Blackman,
+    Bartlett,
+    /// Shape parameter beta (0 is boxcar, 5 is close to Hamming, 8.6 to
+    /// Blackman).
+    Kaiser(f64),
+    /// Taper fraction alpha in [0, 1] (0 is boxcar, 1 is Hann).
+    Tukey(f64),
+    /// Standard deviation in samples.
+    Gaussian(f64),
+    /// Your own coefficients.
+    Custom(Vector<f64>),
+}
+
+fn count(what: str, m: usize) throws (SignalError) {
+    if m == 0 {
+        throw SignalError::length(f"`{what}` length", 0, "at least 1 (pass `m >= 1`)");
+    }
+}
+
+// The symmetric window of `m` points from `f(n, m)`, or the periodic one.
+fn build(m: usize, sym: bool, f: fn(f64, f64) -> f64) -> Vector<f64> {
+    if m == 1 { return Array::full([1], 1.0); }
+    let len = if sym { m } else { m + 1 };
+    let mf = len as f64;
+    Array::from_fn([m], |i: [usize; 1]| -> f64 { f(i[0] as f64, mf) })
+}
+
+// A generalized cosine window sum_k (-1)^k a_k cos(2 pi k n / (M - 1)).
+fn cosines(m: usize, sym: bool, a: List<f64>) -> Vector<f64> {
+    build(m, sym, |n: f64, mf: f64| -> f64 {
+        let t = 2.0 * f64::PI * n / (mf - 1.0);
+        let s = 0.0;
+        let sign = 1.0;
+        for k in 0..a.len() {
+            s += sign * a[k] * (t * (k as f64)).cos();
+            sign = -sign;
+        }
+        s
+    })
+}
+
+/// The Hann window `0.5 - 0.5 cos(2 pi n / (m - 1))`.
+///
+/// ```nabi
+/// println(try signal::window::hann(5)); // [0.0, 0.5, 1.0, 0.5, 0.0]
+/// ```
+pub fn hann(m: usize, sym: bool = true) throws (SignalError) -> Vector<f64> {
+    try count("hann", m);
+    cosines(m, sym, [0.5, 0.5])
+}
+
+/// The Hamming window `0.54 - 0.46 cos(2 pi n / (m - 1))`.
+///
+/// ```nabi
+/// println(try signal::window::hamming(3)); // [0.08, 1.0, 0.08]
+/// ```
+pub fn hamming(m: usize, sym: bool = true) throws (SignalError) -> Vector<f64> {
+    try count("hamming", m);
+    cosines(m, sym, [0.54, 0.46])
+}
+
+/// The Blackman window `0.42 - 0.5 cos(2 pi n / (m - 1)) + 0.08 cos(4 pi n / (m - 1))`.
+///
+/// ```nabi
+/// println(try signal::window::blackman(3)); // [0.0, 1.0, 0.0] (to rounding)
+/// ```
+pub fn blackman(m: usize, sym: bool = true) throws (SignalError) -> Vector<f64> {
+    try count("blackman", m);
+    cosines(m, sym, [0.42, 0.5, 0.08])
+}
+
+/// The triangular Bartlett window, zero at both ends.
+///
+/// ```nabi
+/// println(try signal::window::bartlett(5)); // [0.0, 0.5, 1.0, 0.5, 0.0]
+/// ```
+pub fn bartlett(m: usize, sym: bool = true) throws (SignalError) -> Vector<f64> {
+    try count("bartlett", m);
+    build(m, sym, |n: f64, mf: f64| -> f64 {
+        let x = 2.0 * n / (mf - 1.0);
+        if n <= (mf - 1.0) / 2.0 { x } else { 2.0 - x }
+    })
+}
+
+/// `exp(-x) I0(x)`, the scaled modified Bessel function of order 0, for
+/// `x >= 0`: the power series below 30, the asymptotic series above
+/// (Abramowitz and Stegun 9.7.1), both to about 1e-16 relative.
+pub(pkg) fn i0e(x: f64) -> f64 {
+    if x < 30.0 {
+        let q = 0.25 * x * x;
+        let term = 1.0;
+        let s = 1.0;
+        let k = 1.0;
+        while term > 1e-17 * s {
+            term *= q / (k * k);
+            s += term;
+            k += 1.0;
+        }
+        return s * (-x).exp();
+    }
+    // e^-x I0(x) ~ (2 pi x)^-1/2 sum ((2k - 1)!!)^2 / (k! (8x)^k)
+    let s = 1.0;
+    let term = 1.0;
+    for k in 1..12 {
+        let kf = k as f64;
+        term *= (2.0 * kf - 1.0) * (2.0 * kf - 1.0) / (kf * 8.0 * x);
+        s += term;
+    }
+    s / (2.0 * f64::PI * x).sqrt()
+}
+
+/// The Kaiser window `I0(beta sqrt(1 - (2n / (m - 1) - 1)^2)) / I0(beta)`.
+/// `beta` must be finite and at least 0; `kaiser_beta` picks it from an
+/// attenuation.
+///
+/// ```nabi
+/// let w = try signal::window::kaiser(5, 0.0);
+/// println(w); // [1.0, 1.0, 1.0, 1.0, 1.0]
+/// ```
+pub fn kaiser(m: usize, beta: f64, sym: bool = true) throws (SignalError) -> Vector<f64> {
+    try count("kaiser", m);
+    if !(beta >= 0.0) || !beta.is_finite() {
+        throw SignalError::value("`kaiser` beta", f"{beta}", "a finite beta >= 0 (8.6 is a common choice; see `kaiser_beta`)");
+    }
+    let d = i0e(beta);
+    build(m, sym, |n: f64, mf: f64| -> f64 {
+        let r = 2.0 * n / (mf - 1.0) - 1.0;
+        let a = beta * (1.0 - r * r).max(0.0).sqrt();
+        i0e(a) / d * (a - beta).exp()
+    })
+}
+
+/// The Kaiser `beta` for a stopband attenuation of `atten` dB (Kaiser's
+/// empirical formula, as SciPy's `kaiser_beta`).
+///
+/// ```nabi
+/// println(signal::window::kaiser_beta(60.0)); // 5.65..
+/// ```
+pub fn kaiser_beta(atten: f64) -> f64 {
+    if atten > 50.0 {
+        0.1102 * (atten - 8.7)
+    } else if atten > 21.0 {
+        0.5842 * (atten - 21.0) ** 0.4 + 0.07886 * (atten - 21.0)
+    } else {
+        0.0
+    }
+}
+
+/// The Tukey (tapered cosine) window: flat in the middle, cosine
+/// tapers over a fraction `alpha` of the length; `alpha` 0 is boxcar
+/// and 1 is Hann.
+///
+/// ```nabi
+/// println(try signal::window::tukey(5, alpha: 1.0)); // [0.0, 0.5, 1.0, 0.5, 0.0]
+/// ```
+pub fn tukey(m: usize, alpha: f64 = 0.5, sym: bool = true) throws (SignalError) -> Vector<f64> {
+    try count("tukey", m);
+    if !(alpha >= 0.0 && alpha <= 1.0) {
+        throw SignalError::value("`tukey` alpha", f"{alpha}", "a taper fraction in [0, 1] (0 is boxcar, 1 is Hann)");
+    }
+    if alpha == 0.0 { return Array::full([m], 1.0); }
+    if m == 1 { return Array::full([1], 1.0); }
+    let len = if sym { m } else { m + 1 };
+    let mf = len as f64;
+    let width = (alpha * (mf - 1.0) / 2.0).floor() as usize;
+    Array::from_fn([m], |i: [usize; 1]| -> f64 {
+        let k = i[0];
+        let n = k as f64;
+        if k <= width {
+            0.5 * (1.0 + (f64::PI * (-1.0 + 2.0 * n / alpha / (mf - 1.0))).cos())
+        } else if k < len - width - 1 {
+            1.0
+        } else {
+            0.5 * (1.0 + (f64::PI * (-2.0 / alpha + 1.0 + 2.0 * n / alpha / (mf - 1.0))).cos())
+        }
+    })
+}
+
+/// The Gaussian window `exp(-((n - (m - 1) / 2) / std)^2 / 2)`.
+///
+/// ```nabi
+/// let w = try signal::window::gaussian(3, 1.0);
+/// println(w); // [0.606.., 1.0, 0.606..]
+/// ```
+pub fn gaussian(m: usize, std: f64, sym: bool = true) throws (SignalError) -> Vector<f64> {
+    try count("gaussian", m);
+    if !(std > 0.0) || !std.is_finite() {
+        throw SignalError::value("`gaussian` std", f"{std}", "a finite std > 0, in samples");
+    }
+    build(m, sym, |n: f64, mf: f64| -> f64 {
+        let t = (n - (mf - 1.0) / 2.0) / std;
+        (-0.5 * t * t).exp()
+    })
+}
+
+/// The window `w` with `m` points (`sym` as for each window). A
+/// `Custom` one must already have `m` points.
+///
+/// ```nabi
+/// use signal::window::{Window, get};
+///
+/// println(try get(Window::Hann, 3)); // [0.0, 1.0, 0.0]
+/// ```
+pub fn get(w: Window, m: usize, sym: bool = true) throws (SignalError) -> Vector<f64> {
+    match w {
+        Boxcar => {
+            try count("boxcar", m);
+            Array::full([m], 1.0)
+        },
+        Hann => try hann(m, sym),
+        Hamming => try hamming(m, sym),
+        Blackman => try blackman(m, sym),
+        Bartlett => try bartlett(m, sym),
+        Kaiser(beta) => try kaiser(m, beta, sym),
+        Tukey(alpha) => try tukey(m, alpha, sym),
+        Gaussian(std) => try gaussian(m, std, sym),
+        Custom(v) => {
+            if v.len() != m {
+                throw SignalError::length("custom window length", v.len(), f"{m} points to match the segment");
+            }
+            v.copy()
+        },
+    }
+}

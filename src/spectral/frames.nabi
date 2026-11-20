@@ -1,0 +1,180 @@
+//! The short-time Fourier transform, its inverse by weighted overlap-add
+//! (Griffin and Lim 1984), and the spectrogram, with SciPy's framing.
+
+use pkg::SignalError;
+use pkg::convert::{RealSamples, vector, split};
+use pkg::fft::freq::rfftfreq;
+use pkg::fft::real::RealPlan;
+use pkg::filter::resample::Detrend;
+use pkg::spectral::plan;
+use pkg::spectral::psd::Scaling;
+use pkg::window::Window;
+use core::array::{Array, Matrix, Vector};
+use core::num::Complex;
+
+/// An STFT: `z[k, m]` is frequency `f[k]` in the segment centred at
+/// time `t[m]`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Stft {
+    pub f: Vector<f64>;
+    pub t: Vector<f64>;
+    pub z: Matrix<Complex<f64>>;
+}
+
+/// A spectrogram: `s[k, m]` is the power at `f[k]` in the segment
+/// centred at `t[m]`.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Spectrogram {
+    pub f: Vector<f64>;
+    pub t: Vector<f64>;
+    pub s: Matrix<f64>;
+}
+
+fn rate(what: str, fs: f64) throws (SignalError) {
+    if !(fs > 0.0) || !fs.is_finite() {
+        throw SignalError::value(f"`{what}` sampling rate fs", f"{fs}", "a finite fs > 0");
+    }
+}
+
+/// The STFT of `x` (as SciPy's `stft`): `nperseg / 2` zeros added at
+/// each end and zeros at the end to fill the last segment, so every
+/// sample is covered; segments of `nperseg` (256) overlapping by
+/// `noverlap` (half), windowed by a periodic Hann window, each a real
+/// FFT of `nfft` points scaled by `1 / sum(window)`. `istft` inverts
+/// it when the window and overlap satisfy the overlap-add condition
+/// (Hann at half overlap does).
+///
+/// ```nabi
+/// use core::array::Array;
+///
+/// let x = Array::from_fn([1000], |i: [usize; 1]| -> f64 { (i[0] as f64 * 0.3).sin() });
+/// let s = try signal::spectral::stft(x, nperseg: 64);
+/// println(s.z.shape()); // [33, 33]
+/// ```
+pub fn stft(x: some RealSamples, fs: f64 = 1.0, window: Window = Window::Hann, nperseg: usize = 256, noverlap: usize? = none, nfft: usize? = none) throws (SignalError) -> Stft {
+    try rate("stft", fs);
+    let xs = x.to_reals();
+    if xs.len() == 0 {
+        throw SignalError::length("`stft` signal length", 0, "at least 1 sample");
+    }
+    let sp = try plan("stft", xs.len(), window, nperseg, noverlap, nfft, |m| m / 2);
+    let half = sp.nperseg / 2;
+    let ext: List<f64> = List::filled(half, 0.0);
+    for v in xs { ext.push(v); }
+    for _ in 0..half { ext.push(0.0); }
+    let rem = (ext.len() - sp.nperseg) % sp.step;
+    let nadd = if ext.len() < sp.nperseg { sp.nperseg - ext.len() } else if rem == 0 { 0 } else { sp.step - rem };
+    for _ in 0..nadd { ext.push(0.0); }
+    let nseg = sp.count(ext.len());
+    let p = try RealPlan::new(sp.nfft);
+    let nb = sp.nfft / 2 + 1;
+    let s1 = sp.win.sum();
+    let cells: List<Complex<f64>> = List::filled(nb * nseg, Complex { re: 0.0, im: 0.0 });
+    for m in 0..nseg {
+        let (re, im) = try sp.spectrum(p, ext, m, none);
+        for k in 0..nb {
+            cells[k * nseg + m] = Complex { re: re[k] / s1, im: im[k] / s1 };
+        }
+    }
+    let t = List::from_fn(nseg, |m| ((m * sp.step) as f64) / fs);
+    Stft { f: try rfftfreq(sp.nfft, d: 1.0 / fs), t: vector(t), z: Array::view_list(cells, [nb, nseg]) }
+}
+
+/// The signal back from its STFT (as SciPy's `istft`): each column is
+/// inverse-transformed, windowed and overlap-added, divided by the
+/// summed squared window, and the `nperseg / 2` boundary samples are
+/// dropped. `nperseg` defaults to `2 (rows - 1)`; pass the `nperseg`,
+/// `noverlap`, `nfft` and `window` given to `stft`. Returns the
+/// samples; trim them to the original length.
+///
+/// ```nabi
+/// use core::array::Array;
+///
+/// let x = Array::from_fn([500], |i: [usize; 1]| -> f64 { (i[0] as f64 * 0.1).cos() });
+/// let s = try signal::spectral::stft(x, nperseg: 64);
+/// let y = try signal::spectral::istft(s.z, nperseg: 64);
+/// println((y[100] - x[100]).abs() < 1e-12); // true
+/// ```
+pub fn istft(z: Matrix<Complex<f64>>, fs: f64 = 1.0, window: Window = Window::Hann, nperseg: usize? = none, noverlap: usize? = none, nfft: usize? = none) throws (SignalError) -> Vector<f64> {
+    try rate("istft", fs);
+    let shape = z.shape();
+    let nb = shape[0];
+    let nseg = shape[1];
+    if nb < 2 || nseg == 0 {
+        throw SignalError::value("`istft` input shape", f"{shape:?}", "[bins, segments] with at least 2 bins and 1 segment (as `stft` returns)");
+    }
+    let nperseg = nperseg ?? 2 * (nb - 1);
+    let nfft = nfft ?? nperseg;
+    if nfft / 2 + 1 != nb {
+        throw SignalError::length("`istft` bins", nb, f"nfft / 2 + 1 = {nfft / 2 + 1} (pass the `nfft:` or `nperseg:` given to `stft`)");
+    }
+    let sp = try plan("istft", nperseg, window, nperseg, noverlap, nfft, |m| m / 2);
+    let p = try RealPlan::new(nfft);
+    let (zr, zi) = split(z);
+    let s1 = sp.win.sum();
+    let len = sp.nperseg + (nseg - 1) * sp.step;
+    let x = List::filled(len, 0.0);
+    let norm = List::filled(len, 0.0);
+    let cr = List::filled(nb, 0.0);
+    let ci = List::filled(nb, 0.0);
+    for m in 0..nseg {
+        for k in 0..nb {
+            cr[k] = zr[k * nseg + m] * s1;
+            ci[k] = zi[k * nseg + m] * s1;
+        }
+        let seg = try p.inverse_split(cr, ci);
+        let o = m * sp.step;
+        for i in 0..sp.nperseg {
+            x[o + i] += seg[i] * sp.win[i];
+            norm[o + i] += sp.win[i] * sp.win[i];
+        }
+    }
+    let half = sp.nperseg / 2;
+    let keep = if len > 2 * half { len - 2 * half } else { 0 };
+    vector(List::from_fn(keep, |i| {
+        let d = norm[half + i];
+        x[half + i] / (if d > 1e-10 { d } else { 1.0 })
+    }))
+}
+
+/// The spectrogram of `x` (as SciPy's `spectrogram`): power spectral
+/// density of each segment, by default `nperseg` 256 samples of a
+/// Tukey(0.25) window overlapping by an eighth, each detrended. No
+/// boundary padding: `t` holds the segment centres.
+///
+/// ```nabi
+/// use core::array::Array;
+///
+/// let x = Array::from_fn([2048], |i: [usize; 1]| -> f64 { (i[0] as f64 * 0.5).sin() });
+/// let s = try signal::spectral::spectrogram(x);
+/// println(s.s.shape()); // [129, 9]
+/// ```
+pub fn spectrogram(x: some RealSamples, fs: f64 = 1.0, window: Window = Window::Tukey(0.25), nperseg: usize = 256, noverlap: usize? = none, nfft: usize? = none, detrend: Detrend? = Detrend::Constant, scaling: Scaling = Scaling::Density) throws (SignalError) -> Spectrogram {
+    try rate("spectrogram", fs);
+    let xs = x.to_reals();
+    let sp = try plan("spectrogram", xs.len(), window, nperseg, noverlap, nfft, |m| m / 8);
+    let nseg = sp.count(xs.len());
+    let p = try RealPlan::new(sp.nfft);
+    let nb = sp.nfft / 2 + 1;
+    let s1 = 0.0;
+    let s2 = 0.0;
+    for w in sp.win {
+        s1 += w;
+        s2 += w * w;
+    }
+    let scale = match scaling {
+        Density => 1.0 / (fs * s2),
+        Spectrum => 1.0 / (s1 * s1),
+    };
+    let last = if sp.nfft % 2 == 0 { nb - 1 } else { nb };
+    let cells = List::filled(nb * nseg, 0.0);
+    for m in 0..nseg {
+        let (re, im) = try sp.spectrum(p, xs, m, detrend);
+        for k in 0..nb {
+            let v = (re[k] * re[k] + im[k] * im[k]) * scale;
+            cells[k * nseg + m] = if k > 0 && k < last { 2.0 * v } else { v };
+        }
+    }
+    let t = List::from_fn(nseg, |m| ((m * sp.step) as f64 + (sp.nperseg as f64) / 2.0) / fs);
+    Spectrogram { f: try rfftfreq(sp.nfft, d: 1.0 / fs), t: vector(t), s: Array::view_list(cells, [nb, nseg]) }
+}

@@ -1,0 +1,91 @@
+//! The frequencies of FFT bins, and moving the zero frequency to the
+//! middle.
+
+use pkg::SignalError;
+use core::array::{Array, Vector};
+
+/// The frequency of each `fft` bin for `n` samples spaced `d` apart
+/// (`d = 1 / fs`): `[0, 1, .., n/2 - 1, -n/2, .., -1] / (d n)` for even
+/// `n`, as NumPy.
+///
+/// ```nabi
+/// println(try signal::fft::fftfreq(4, d: 0.25)); // [0.0, 1.0, -2.0, -1.0]
+/// ```
+pub fn fftfreq(n: usize, d: f64 = 1.0) throws (SignalError) -> Vector<f64> {
+    if n == 0 {
+        throw SignalError::length("`fftfreq` n", 0, "at least 1");
+    }
+    if !(d > 0.0) || !d.is_finite() {
+        throw SignalError::value("`fftfreq` spacing d", f"{d}", "a finite d > 0 (d is 1 / fs)");
+    }
+    let s = 1.0 / (d * (n as f64));
+    let h = (n - 1) / 2 + 1;
+    Array::from_fn([n], |i: [usize; 1]| -> f64 {
+        let k = i[0];
+        if k < h { (k as f64) * s } else { -((n - k) as f64) * s }
+    })
+}
+
+/// The frequency of each `rfft` bin: `[0, 1, .., n/2] / (d n)`.
+///
+/// ```nabi
+/// println(try signal::fft::rfftfreq(4, d: 0.25)); // [0.0, 1.0, 2.0]
+/// ```
+pub fn rfftfreq(n: usize, d: f64 = 1.0) throws (SignalError) -> Vector<f64> {
+    if n == 0 {
+        throw SignalError::length("`rfftfreq` n", 0, "at least 1");
+    }
+    if !(d > 0.0) || !d.is_finite() {
+        throw SignalError::value("`rfftfreq` spacing d", f"{d}", "a finite d > 0 (d is 1 / fs)");
+    }
+    let s = 1.0 / (d * (n as f64));
+    Array::from_fn([n / 2 + 1], |i: [usize; 1]| -> f64 { (i[0] as f64) * s })
+}
+
+fn roll<T, const N: usize>(x: Array<T, N>, axes: List<usize>?, inverse: bool) -> Array<T, N> {
+    let shape = x.shape();
+    let shift: [usize; N] = [0; N];
+    let ax = axes ?? List::from_fn(N, |i| i);
+    for a in ax {
+        if a < N && shape[a] > 0 {
+            let l = shape[a];
+            // Output index i reads input (i + shift) mod l.
+            shift[a] = if inverse { l / 2 } else { l - l / 2 };
+        }
+    }
+    Array::from_fn(shape, |idx: [usize; N]| -> T {
+        let src = idx;
+        for k in 0..N {
+            if shape[k] > 0 {
+                src[k] = (idx[k] + shift[k]) % shape[k];
+            }
+        }
+        x.at(src)
+    })
+}
+
+/// `x` with the zero-frequency bin moved to the middle of each axis in
+/// `axes` (every axis by default), for plotting a spectrum. Axes at or
+/// past the rank are ignored.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let f = try signal::fft::fftfreq(5);
+/// println(signal::fft::fftshift(f)); // [-0.4, -0.2, 0.0, 0.2, 0.4]
+/// ```
+pub fn fftshift<T, const N: usize>(x: Array<T, N>, axes: List<usize>? = none) -> Array<T, N> {
+    roll(x, axes, false)
+}
+
+/// The inverse of `fftshift` (they differ for odd lengths).
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let v: Vector<i64> = [1, 2, 3, 4, 5];
+/// println(signal::fft::ifftshift(signal::fft::fftshift(v))); // [1, 2, 3, 4, 5]
+/// ```
+pub fn ifftshift<T, const N: usize>(x: Array<T, N>, axes: List<usize>? = none) -> Array<T, N> {
+    roll(x, axes, true)
+}

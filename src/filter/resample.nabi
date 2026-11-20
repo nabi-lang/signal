@@ -1,0 +1,142 @@
+//! Changing the sample rate (Fourier method and decimation) and removing
+//! trends.
+
+use pkg::SignalError;
+use pkg::convert::{RealSamples, vector};
+use pkg::fft::plan::Norm;
+use pkg::fft::real::RealPlan;
+use pkg::filter::Band;
+use pkg::filter::apply::{filtfilt, sosfiltfilt};
+use pkg::filter::fir::firwin;
+use pkg::filter::iir::cheby1;
+use core::array::Vector;
+
+/// `x` resampled to `num` samples by the Fourier method (as SciPy's
+/// `resample`): the spectrum is cut or zero-padded, splitting or joining
+/// the Nyquist bin, and transformed back. Exact for band-limited
+/// periodic signals; it treats `x` as one period, so an `x` whose ends
+/// do not meet rings at the edges (window it, or use `decimate`).
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [0, 1, 0, -1];
+/// println(try signal::filter::resample(x, 8)); // [0.0, 0.7071.., 1.0, 0.7071.., 0.0, ..]
+/// ```
+pub fn resample(x: some RealSamples, num: usize) throws (SignalError) -> Vector<f64> {
+    let xs = x.to_reals();
+    let nx = xs.len();
+    if nx == 0 {
+        throw SignalError::length("`resample` signal length", 0, "at least 1 sample");
+    }
+    if num == 0 {
+        throw SignalError::length("`resample` output length num", 0, "at least 1 sample");
+    }
+    let p = try RealPlan::new(nx);
+    let (xr, xi) = try p.forward_split(xs);
+    let nb = num / 2 + 1;
+    let yr = List::filled(nb, 0.0);
+    let yi = List::filled(nb, 0.0);
+    let n = if num < nx { num } else { nx };
+    let nyq = n / 2 + 1;
+    for k in 0..nyq {
+        yr[k] = xr[k];
+        yi[k] = xi[k];
+    }
+    if n % 2 == 0 {
+        if num < nx {
+            yr[n / 2] *= 2.0;
+            yi[n / 2] *= 2.0;
+        } else if nx < num {
+            yr[n / 2] *= 0.5;
+            yi[n / 2] *= 0.5;
+        }
+    }
+    let q = try RealPlan::new(num);
+    let y = try q.inverse_split(yr, yi, Norm::Backward);
+    let s = (num as f64) / (nx as f64);
+    vector(List::from_fn(num, |i| y[i] * s))
+}
+
+/// `x` low-pass filtered and kept every `q`th sample (as SciPy's
+/// `decimate` with zero phase): an order-8 Chebyshev I filter (0.05 dB
+/// ripple, cutoff `0.8 / q` of Nyquist) run forward and backward, or
+/// with `fir` a Hamming-windowed FIR of `20 q + 1` taps. For large `q`
+/// decimate in stages (`q` up to about 13 each).
+///
+/// ```nabi
+/// use core::array::{Array, Vector};
+///
+/// let x: Vector<f64> = Array::full([100], 1.0);
+/// let y = try signal::filter::decimate(x, 4);
+/// println(y.len()); // 25
+/// ```
+pub fn decimate(x: some RealSamples, q: usize, fir: bool = false) throws (SignalError) -> Vector<f64> {
+    if q == 0 {
+        throw SignalError::length("`decimate` factor q", 0, "q >= 1 (1 keeps every sample)");
+    }
+    let xs = x.to_reals();
+    if q == 1 { return vector(xs); }
+    let cut = 0.8 / (q as f64);
+    let y = if fir {
+        let b = try firwin(20 * q + 1, Band::Lowpass(1.0 / (q as f64)));
+        let a: Vector<f64> = [1.0];
+        try filtfilt(b, a, xs)
+    } else {
+        try sosfiltfilt(try cheby1(8, 0.05, Band::Lowpass(cut)), xs)
+    };
+    let m = (y.len() + q - 1) / q;
+    vector(List::from_fn(m, |i| y[i * q]))
+}
+
+/// What `detrend` removes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Detrend {
+    /// The mean.
+    Constant,
+    /// The least-squares line.
+    Linear,
+}
+
+/// `x` minus its mean (`Detrend::Constant`) or its least-squares line
+/// (`Detrend::Linear`, the default).
+///
+/// ```nabi
+/// use signal::filter::{detrend, Detrend};
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 2, 3, 4];
+/// println(try detrend(x)); // [0.0, 0.0, 0.0, 0.0] (to rounding)
+/// println(try detrend(x, Detrend::Constant)); // [-1.5, -0.5, 0.5, 1.5]
+/// ```
+pub fn detrend(x: some RealSamples, kind: Detrend = Detrend::Linear) throws (SignalError) -> Vector<f64> {
+    let xs = x.to_reals();
+    if xs.len() == 0 {
+        throw SignalError::length("`detrend` signal length", 0, "at least 1 sample");
+    }
+    vector(remove(xs, kind))
+}
+
+/// `xs` minus its mean or line, as a list.
+pub(pkg) fn remove(xs: List<f64>, kind: Detrend) -> List<f64> {
+    let n = xs.len();
+    let nf = n as f64;
+    let mean = xs.sum() / nf;
+    match kind {
+        Constant => List::from_fn(n, |i| xs[i] - mean),
+        Linear => {
+            if n == 1 { return [0.0]; }
+            // Centred abscissa: slope = sum t (x - mean) / sum t^2.
+            let c = (nf - 1.0) / 2.0;
+            let num = 0.0;
+            let den = 0.0;
+            for i in 0..n {
+                let t = (i as f64) - c;
+                num += t * (xs[i] - mean);
+                den += t * t;
+            }
+            let slope = num / den;
+            List::from_fn(n, |i| xs[i] - mean - slope * ((i as f64) - c))
+        },
+    }
+}

@@ -1,0 +1,164 @@
+//! `Plan`: a length's passes and twiddles, built once and reused.
+
+use pkg::SignalError;
+use pkg::convert::{split, join};
+use pkg::fft::bluestein::Bluestein;
+use pkg::fft::stockham::{Stockham, factor};
+use core::array::Vector;
+use core::num::Complex;
+
+/// How a transform is scaled: `Backward` (the default, as NumPy)
+/// leaves the forward transform unscaled and divides the inverse by
+/// `n`; `Ortho` divides both by `sqrt(n)`, so the pair is unitary;
+/// `Forward` divides the forward transform by `n`.
+///
+/// ```nabi
+/// use signal::fft::{fft, Norm};
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 1, 1, 1];
+/// println(signal::real(try fft(x, norm: Norm::Ortho))); // [2.0, 0.0, 0.0, 0.0]
+/// ```
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Norm {
+    Backward,
+    Ortho,
+    Forward,
+}
+
+impl Norm {
+    /// The factor for a transform of length `n`, `inverse` or not.
+    pub(pkg) fn scale(self, n: usize, inverse: bool) -> f64 {
+        let nf = n as f64;
+        match self {
+            Backward => if inverse { 1.0 / nf } else { 1.0 },
+            Ortho => 1.0 / nf.sqrt(),
+            Forward => if inverse { 1.0 } else { 1.0 / nf },
+        }
+    }
+}
+
+/// A complex FFT of one length with its twiddles computed once: build
+/// it with `Plan::new(n)` and run it on many signals. Any length works:
+/// lengths whose prime factors are all at most 61 use a mixed-radix
+/// Stockham FFT (radix 4, 2, 3, 5 and direct odd-prime butterflies),
+/// others Bluestein's chirp-z algorithm over a power of two. Either way
+/// the cost is O(n log n) and the error about `eps * log2(n)` relative
+/// to the signal's norm.
+///
+/// A plan holds scratch buffers, so one plan serves one thread at a
+/// time (it is not `Sync`); give each thread its own.
+///
+/// ```nabi
+/// use signal::fft::Plan;
+/// use core::array::{Array, Vector};
+/// use core::num::Complex;
+///
+/// let p = try Plan::new(8);
+/// let x: Vector<Complex<f64>> = Array::full([8], 1.0 + 0i);
+/// let y = try p.forward(x);
+/// println(y[0]); // 8+0i
+/// ```
+pub struct Plan {
+    n: usize;
+    core: Stockham;
+    blue: Bluestein?;
+}
+
+impl Plan {
+    /// The plan for length `n` (at least 1).
+    pub fn new(n: usize) throws (SignalError) -> Plan {
+        if n == 0 {
+            throw SignalError::length("`Plan::new` length", 0, "at least 1 (an FFT of no samples has no value)");
+        }
+        match factor(n) {
+            f: List<usize> => Plan { n: n, core: Stockham::new(n, f), blue: none },
+            none => Plan { n: n, core: Stockham::new(1, []), blue: Bluestein::new(n) },
+        }
+    }
+
+    /// The length this plan transforms.
+    pub fn len(self) -> usize { self.n }
+
+    /// `true` when this length uses Bluestein's algorithm (it has a
+    /// prime factor above 61) and so runs a few times slower than a
+    /// nearby smooth length; see `next_fast_len`.
+    pub fn is_bluestein(self) -> bool { self.blue is Bluestein }
+
+    /// The forward DFT `X_k = sum_j x_j exp(-2 pi i j k / n)` of the
+    /// split parts `re` / `im` in place, scaled by `norm`. Both lists
+    /// hold exactly `len()` items. The fastest way to run a plan: no
+    /// conversion and no allocation.
+    pub fn forward_split(self, re: List<f64>, im: List<f64>, norm: Norm = Norm::Backward) throws (SignalError) {
+        try self.check(re, im);
+        self.raw(re, im);
+        scale(re, im, norm.scale(self.n, false));
+    }
+
+    /// The inverse DFT `x_j = sum_k X_k exp(2 pi i j k / n)` (divided by
+    /// `n` under `Norm::Backward`) of `re` / `im` in place.
+    pub fn inverse_split(self, re: List<f64>, im: List<f64>, norm: Norm = Norm::Backward) throws (SignalError) {
+        try self.check(re, im);
+        self.raw(im, re);
+        scale(re, im, norm.scale(self.n, true));
+    }
+
+    /// The forward DFT of `x`, which has `len()` samples.
+    pub fn forward(self, x: Vector<Complex<f64>>, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<Complex<f64>> {
+        let (re, im) = split(x);
+        try self.forward_split(re, im, norm);
+        join(re, im)
+    }
+
+    /// The inverse DFT of `x`, which has `len()` samples.
+    pub fn inverse(self, x: Vector<Complex<f64>>, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<Complex<f64>> {
+        let (re, im) = split(x);
+        try self.inverse_split(re, im, norm);
+        join(re, im)
+    }
+
+    fn check(self, re: List<f64>, im: List<f64>) throws (SignalError) {
+        if re.len() != self.n || im.len() != self.n {
+            let got = if re.len() != self.n { re.len() } else { im.len() };
+            throw SignalError::length("signal length for this plan", got, f"{self.n} (make a `Plan::new({got})` for it)");
+        }
+    }
+
+    // The unscaled forward transform in place; swap the parts for the
+    // inverse.
+    pub(pkg) fn raw(self, re: List<f64>, im: List<f64>) {
+        match self.blue {
+            b: Bluestein => b.run(re, im),
+            none => self.core.run(re, im),
+        }
+    }
+}
+
+/// Multiply both parts by `s` (nothing when `s` is 1).
+pub(pkg) fn scale(re: List<f64>, im: List<f64>, s: f64) {
+    if s == 1.0 { return; }
+    for i in 0..re.len() {
+        re[i] *= s;
+        im[i] *= s;
+    }
+}
+
+/// The smallest `m >= n` whose prime factors are 2, 3 and 5 only: the
+/// fastest lengths to pad to (for convolution, say).
+///
+/// ```nabi
+/// println(signal::fft::next_fast_len(1009)); // 1024
+/// println(signal::fft::next_fast_len(1000)); // 1000
+/// ```
+pub fn next_fast_len(n: usize) -> usize {
+    if n <= 1 { return 1; }
+    let m = n;
+    loop {
+        let k = m;
+        while k % 2 == 0 { k /= 2; }
+        while k % 3 == 0 { k /= 3; }
+        while k % 5 == 0 { k /= 5; }
+        if k == 1 { return m; }
+        m += 1;
+    }
+}

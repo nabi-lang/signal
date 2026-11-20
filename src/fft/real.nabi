@@ -1,0 +1,191 @@
+//! Real-input FFT: an even length n packs x into n / 2 complex points
+//! (z_j = x_2j + i x_2j+1), runs one half-length FFT and untangles the
+//! even and odd halves with one twiddle per bin; an odd length runs the
+//! full complex FFT. About half the work of a complex FFT of n.
+
+use pkg::SignalError;
+use pkg::fft::plan::{Plan, Norm};
+use pkg::fft::stockham::cis;
+use core::array::Vector;
+use core::num::Complex;
+
+/// A real FFT of one length, reusable: `forward` gives the `n / 2 + 1`
+/// non-negative frequency bins, `inverse` takes them back.
+///
+/// ```nabi
+/// use signal::fft::RealPlan;
+/// use core::array::Vector;
+///
+/// let p = try RealPlan::new(4);
+/// let x: Vector<f64> = [1, 2, 3, 4];
+/// let s = try p.forward(x);
+/// println(s[1]); // -2+2i
+/// let back = try p.inverse(s);
+/// println(back); // [1.0, 2.0, 3.0, 4.0]
+/// ```
+pub struct RealPlan {
+    n: usize;
+    inner: Plan;
+    // exp(-2 pi i k / n), k <= n / 2 (even n).
+    wr: List<f64>;
+    wi: List<f64>;
+    zr: List<f64>;
+    zi: List<f64>;
+}
+
+impl RealPlan {
+    /// The plan for `n` real samples (at least 1).
+    pub fn new(n: usize) throws (SignalError) -> RealPlan {
+        if n == 0 {
+            throw SignalError::length("`RealPlan::new` length", 0, "at least 1 (an FFT of no samples has no value)");
+        }
+        if n % 2 == 1 {
+            return RealPlan { n: n, inner: try Plan::new(n), wr: [], wi: [], zr: List::filled(n, 0.0), zi: List::filled(n, 0.0) };
+        }
+        let h = n / 2;
+        let wr = List::filled(h + 1, 0.0);
+        let wi = List::filled(h + 1, 0.0);
+        for k in 0..=h {
+            let (c, s) = cis(k, n);
+            wr[k] = c;
+            wi[k] = -s;
+        }
+        RealPlan { n: n, inner: try Plan::new(h), wr: wr, wi: wi, zr: List::filled(h, 0.0), zi: List::filled(h, 0.0) }
+    }
+
+    /// The number of real samples.
+    pub fn len(self) -> usize { self.n }
+
+    /// The number of bins `forward` gives: `n / 2 + 1`.
+    pub fn bins(self) -> usize { self.n / 2 + 1 }
+
+    /// Bins `0..=n/2` of the DFT of the real `x` (`len()` samples) as
+    /// split parts.
+    pub fn forward_split(self, x: List<f64>, norm: Norm = Norm::Backward) throws (SignalError) -> (List<f64>, List<f64>) {
+        let n = self.n;
+        if x.len() != n {
+            throw SignalError::length("signal length for this plan", x.len(), f"{n} (make a `RealPlan::new({x.len()})` for it)");
+        }
+        let nb = n / 2 + 1;
+        let or = List::filled(nb, 0.0);
+        let oi = List::filled(nb, 0.0);
+        let zr = self.zr;
+        let zi = self.zi;
+        if n % 2 == 1 {
+            for j in 0..n {
+                zr[j] = x[j];
+                zi[j] = 0.0;
+            }
+            self.inner.raw(zr, zi);
+            for k in 0..nb {
+                or[k] = zr[k];
+                oi[k] = zi[k];
+            }
+        } else {
+            let h = n / 2;
+            for j in 0..h {
+                zr[j] = x[2 * j];
+                zi[j] = x[2 * j + 1];
+            }
+            self.inner.raw(zr, zi);
+            let wr = self.wr;
+            let wi = self.wi;
+            for k in 0..=h {
+                let a = if k == h { 0 } else { k };
+                let b = if k == 0 { 0 } else { h - k };
+                let pr = zr[a];
+                let pi = zi[a];
+                // conj(Z_(h-k))
+                let qr = zr[b];
+                let qi = -zi[b];
+                let er = 0.5 * (pr + qr);
+                let ei = 0.5 * (pi + qi);
+                // O = -i (Z - Zc) / 2
+                let dr = 0.5 * (pr - qr);
+                let di = 0.5 * (pi - qi);
+                let o_r = di;
+                let o_i = -dr;
+                or[k] = er + wr[k] * o_r - wi[k] * o_i;
+                oi[k] = ei + wr[k] * o_i + wi[k] * o_r;
+            }
+        }
+        let s = norm.scale(n, false);
+        if s != 1.0 {
+            for k in 0..nb {
+                or[k] *= s;
+                oi[k] *= s;
+            }
+        }
+        (or, oi)
+    }
+
+    /// The `len()` real samples whose bins `0..=n/2` are `re` / `im`
+    /// (`bins()` of each). The imaginary parts of bin 0, and of bin
+    /// `n / 2` for even `n`, are ignored, as for any real signal.
+    pub fn inverse_split(self, re: List<f64>, im: List<f64>, norm: Norm = Norm::Backward) throws (SignalError) -> List<f64> {
+        let n = self.n;
+        let nb = n / 2 + 1;
+        if re.len() != nb || im.len() != nb {
+            throw SignalError::length("spectrum length for this plan", re.len(), f"{nb} bins (`n / 2 + 1` for n = {n})");
+        }
+        let out = List::filled(n, 0.0);
+        let zr = self.zr;
+        let zi = self.zi;
+        // Exact inverse first, then the norm's factor relative to it.
+        let s = norm.scale(n, true) * (n as f64);
+        if n % 2 == 1 {
+            zr[0] = re[0];
+            zi[0] = 0.0;
+            for k in 1..nb {
+                zr[k] = re[k];
+                zi[k] = im[k];
+                zr[n - k] = re[k];
+                zi[n - k] = -im[k];
+            }
+            self.inner.raw(zi, zr);
+            let f = s / (n as f64);
+            for j in 0..n {
+                out[j] = zr[j] * f;
+            }
+            return out;
+        }
+        let h = n / 2;
+        let wr = self.wr;
+        let wi = self.wi;
+        for k in 0..h {
+            let pr = re[k];
+            let pi = if k == 0 { 0.0 } else { im[k] };
+            let qr = re[h - k];
+            let qi = if k == 0 { 0.0 } else { -im[h - k] };
+            let er = 0.5 * (pr + qr);
+            let ei = 0.5 * (pi + qi);
+            let dr = 0.5 * (pr - qr);
+            let di = 0.5 * (pi - qi);
+            // O = d * conj(w^k)
+            let o_r = dr * wr[k] + di * wi[k];
+            let o_i = di * wr[k] - dr * wi[k];
+            // Z = E + i O
+            zr[k] = er - o_i;
+            zi[k] = ei + o_r;
+        }
+        self.inner.raw(zi, zr);
+        let f = s / (h as f64);
+        for j in 0..h {
+            out[2 * j] = zr[j] * f;
+            out[2 * j + 1] = zi[j] * f;
+        }
+        out
+    }
+
+    /// Bins `0..=n/2` of the DFT of `x`.
+    pub fn forward(self, x: Vector<f64>, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<Complex<f64>> {
+        let (re, im) = try self.forward_split(pkg::convert::reals(x), norm);
+        pkg::convert::join(re, im)
+    }
+
+    /// The real signal with bins `x` (`bins()` of them).
+    pub fn inverse(self, x: Vector<Complex<f64>>, norm: Norm = Norm::Backward) throws (SignalError) -> Vector<f64> {
+        let (re, im) = pkg::convert::split(x);
+        pkg::convert::vector(try self.inverse_split(re, im, norm))
+    }
+}

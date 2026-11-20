@@ -1,0 +1,386 @@
+//! Convolution and correlation, 1-d and 2-d, direct or by FFT. Output
+//! sizes and alignment follow SciPy's `scipy.signal.convolve`.
+
+use pkg::SignalError;
+use pkg::convert::{RealSamples, reals, vector};
+use pkg::fft::fit;
+use pkg::fft::nd::along_split;
+use pkg::fft::plan::{Norm, next_fast_len};
+use pkg::fft::real::RealPlan;
+use core::array::{Array, Matrix, Vector};
+
+/// Which part of the full convolution to return.
+///
+/// ```nabi
+/// use signal::conv::{convolve, Mode};
+/// use core::array::Vector;
+///
+/// let a: Vector<f64> = [1, 2, 3];
+/// let v: Vector<f64> = [0, 1, 0.5];
+/// println(try convolve(a, v)); // [0.0, 1.0, 2.5, 4.0, 1.5]
+/// println(try convolve(a, v, mode: Mode::Same)); // [1.0, 2.5, 4.0]
+/// println(try convolve(a, v, mode: Mode::Valid)); // [2.5]
+/// ```
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mode {
+    /// Every overlap: `n + m - 1` points.
+    Full,
+    /// The size of the first input, centred on the full result.
+    Same,
+    /// Only where the inputs overlap fully: `|n - m| + 1` points.
+    Valid,
+}
+
+/// How to compute: `Auto` picks the faster of the two by size.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Method {
+    Auto,
+    /// The sum by its definition, O(n m); exact to rounding.
+    Direct,
+    /// By real FFTs, O((n + m) log(n + m)); error about
+    /// `eps * log2(n + m) * max|a| * max|v| * min(n, m)`.
+    Fft,
+}
+
+/// Whether the direct sum is cheaper than FFTs: the shorter input is
+/// short against the log of the length (blocked FFTs cost about
+/// `12 log2(4m)` flops per output point, the direct sum `2m`).
+fn use_direct(n: usize, m: usize) -> bool {
+    let short = if n < m { n } else { m };
+    let long = if n < m { m } else { n };
+    if long > 4 * short {
+        return (short as f64) <= 4.0 * (4.0 * (short as f64)).log2() + 8.0;
+    }
+    let l = (n + m - 1) as f64;
+    (short as f64) <= 6.0 * l.log2() || n * m <= 4096
+}
+
+// Output points from which a convolution is split over the worker pool.
+const PAR_MIN: usize = 1 << 15;
+
+// The full convolution of `a` and `v`, `a` the longer, by the direct sum.
+fn direct_serial(a: List<f64>, v: List<f64>) -> List<f64> {
+    let n = a.len();
+    let m = v.len();
+    let out = List::filled(n + m - 1, 0.0);
+    // Inner loop over the long input: long and contiguous.
+    for j in 0..m {
+        let vj = v[j];
+        for i in 0..n {
+            out[i + j] += vj * a[i];
+        }
+    }
+    out
+}
+
+/// The full linear convolution of `a` and `v` by real FFTs of a fast
+/// length.
+pub(pkg) fn by_fft(a: List<f64>, v: List<f64>) throws (SignalError) -> List<f64> {
+    let l = a.len() + v.len() - 1;
+    let nfft = next_fast_len(l);
+    let p = try RealPlan::new(nfft);
+    let (ar, ai) = try p.forward_split(fit(a, nfft));
+    let (vr, vi) = try p.forward_split(fit(v, nfft));
+    for k in 0..ar.len() {
+        let t = ar[k] * vr[k] - ai[k] * vi[k];
+        ai[k] = ar[k] * vi[k] + ai[k] * vr[k];
+        ar[k] = t;
+    }
+    let y = try p.inverse_split(ar, ai, Norm::Backward);
+    y.truncate(l);
+    y
+}
+
+/// The full convolution of the long `a` with the short `v` by
+/// overlap-add (Stockham 1966): blocks of `a` against one transform of
+/// `v` of a power-of-two length about `4m`, O(n log m).
+pub(pkg) fn overlap_add(a: List<f64>, v: List<f64>) throws (SignalError) -> List<f64> {
+    let n = a.len();
+    let m = v.len();
+    let nfft: usize = 64;
+    while nfft < 4 * m { nfft *= 2; }
+    let step = nfft - m + 1;
+    let p = try RealPlan::new(nfft);
+    let (vr, vi) = try p.forward_split(fit(v, nfft));
+    let out = List::filled(n + m - 1, 0.0);
+    let seg = List::filled(nfft, 0.0);
+    let start: usize = 0;
+    while start < n {
+        let len = if start + step < n { step } else { n - start };
+        for i in 0..nfft {
+            seg[i] = if i < len { a[start + i] } else { 0.0 };
+        }
+        let (sr, si) = try p.forward_split(seg);
+        for k in 0..sr.len() {
+            let t = sr[k] * vr[k] - si[k] * vi[k];
+            si[k] = sr[k] * vi[k] + si[k] * vr[k];
+            sr[k] = t;
+        }
+        let y = try p.inverse_split(sr, si, Norm::Backward);
+        let keep = len + m - 1;
+        for i in 0..keep {
+            out[start + i] += y[i];
+        }
+        start += step;
+    }
+    out
+}
+
+// One convolution, `a` the longer, by the cheapest method.
+fn one(a: List<f64>, v: List<f64>, method: Method) throws (SignalError) -> List<f64> {
+    let n = a.len();
+    let m = v.len();
+    let d = match method {
+        Auto => use_direct(n, m),
+        Direct => true,
+        Fft => false,
+    };
+    if d {
+        direct_serial(a, v)
+    } else if n > 4 * m {
+        try overlap_add(a, v)
+    } else {
+        try by_fft(a, v)
+    }
+}
+
+/// `full` linear convolution of two lists by `method`. A long input is
+/// cut into blocks convolved on `par` workers; their overlapping tails
+/// are added.
+pub(pkg) fn full(a: List<f64>, v: List<f64>, method: Method) throws (SignalError) -> List<f64> {
+    let (a, v) = if a.len() >= v.len() { (a, v) } else { (v, a) };
+    let n = a.len();
+    let m = v.len();
+    let workers = task::cpu_count();
+    // Blocks no shorter than 4m, so each still does its own work well.
+    let blocks = if n / (4 * m) < 2 * workers { n / (4 * m) } else { 2 * workers };
+    if n < PAR_MIN || workers < 2 || blocks < 2 {
+        return try one(a, v, method);
+    }
+    let per = (n + blocks - 1) / blocks;
+    let items: List<(usize, List<f64>, List<f64>)> = List::new();
+    let lo: usize = 0;
+    while lo < n {
+        let hi = if lo + per < n { lo + per } else { n };
+        items.push((lo, List::from_fn(hi - lo, |i| a[lo + i]), v.clone()));
+        lo = hi;
+    }
+    // Lengths and the method were checked: a block cannot fail.
+    let parts = par::map(items, |it: (usize, List<f64>, List<f64>)| -> (usize, List<f64>) {
+        let (lo, blk, vv) = it;
+        (lo, try! one(blk, vv, method))
+    });
+    let out = List::filled(n + m - 1, 0.0);
+    for (lo, part) in parts {
+        for i in 0..part.len() {
+            out[lo + i] += part[i];
+        }
+    }
+    out
+}
+
+/// The part of `full` (of inputs of lengths `n` and `m`) that `mode`
+/// keeps.
+fn crop(full: List<f64>, n: usize, m: usize, mode: Mode) -> List<f64> {
+    let l = full.len();
+    let keep = match mode {
+        Full => l,
+        Same => n,
+        Valid => if n > m { n - m + 1 } else { m - n + 1 },
+    };
+    let start = (l - keep) / 2;
+    List::from_fn(keep, |i| full[start + i])
+}
+
+fn inputs(what: str, a: List<f64>, v: List<f64>) throws (SignalError) {
+    if a.len() == 0 || v.len() == 0 {
+        let got = if a.len() == 0 { 0 } else { v.len() };
+        throw SignalError::length(f"`{what}` input length", got, "at least 1 sample in each input");
+    }
+}
+
+/// The convolution `(a * v)[k] = sum_i a[i] v[k - i]`, cut to `mode`.
+/// `Method::Auto` (the default) sums directly when one input is short
+/// and uses FFTs otherwise.
+///
+/// ```nabi
+/// use signal::conv::convolve;
+/// use core::array::Vector;
+///
+/// let a: Vector<f64> = [1, 1];
+/// println(try convolve(a, a)); // [1.0, 2.0, 1.0]
+/// ```
+pub fn convolve<A: RealSamples, V: RealSamples>(a: A, v: V, mode: Mode = Mode::Full, method: Method = Method::Auto) throws (SignalError) -> Vector<f64> {
+    let a = a.to_reals();
+    let v = v.to_reals();
+    try inputs("convolve", a, v);
+    vector(crop(try full(a, v, method), a.len(), v.len(), mode))
+}
+
+/// The cross-correlation `c[k] = sum_i a[i + k] v[i]`, as SciPy's
+/// `correlate`: `convolve(a, v reversed)`, so in `Mode::Full` lag 0 is
+/// at index `v.len() - 1`.
+///
+/// ```nabi
+/// use signal::conv::{correlate, Mode};
+/// use core::array::Vector;
+///
+/// let a: Vector<f64> = [0, 1, 2, 0];
+/// let v: Vector<f64> = [1, 2];
+/// println(try correlate(a, v)); // [0.0, 2.0, 5.0, 2.0, 0.0]
+/// println(try correlate(a, v, mode: Mode::Valid)); // [2.0, 5.0, 2.0]
+/// ```
+pub fn correlate<A: RealSamples, V: RealSamples>(a: A, v: V, mode: Mode = Mode::Full, method: Method = Method::Auto) throws (SignalError) -> Vector<f64> {
+    let a = a.to_reals();
+    let v = v.to_reals();
+    try inputs("correlate", a, v);
+    let m = v.len();
+    let r = List::from_fn(m, |i| v[m - 1 - i]);
+    vector(crop(try full(a, r, method), a.len(), m, mode))
+}
+
+/// The lags of each `correlate` output point for inputs of lengths `n`
+/// and `m` in `mode` (as SciPy's `correlation_lags`).
+///
+/// ```nabi
+/// println(signal::conv::correlation_lags(4, 2)); // [-1, 0, 1, 2, 3]
+/// ```
+pub fn correlation_lags(n: usize, m: usize, mode: Mode = Mode::Full) -> Vector<i64> {
+    let l = n + m - 1;
+    let all = List::from_fn(l, |i| (i as i64) - ((m as i64) - 1));
+    let keep = match mode {
+        Full => l,
+        Same => n,
+        Valid => if n > m { n - m + 1 } else { m - n + 1 },
+    };
+    let start = (l - keep) / 2;
+    Array::view_list(List::from_fn(keep, |i| all[start + i]), [keep])
+}
+
+// 2-d.
+
+fn dims(what: str, a: Matrix<f64>) throws (SignalError) {
+    let s = a.shape();
+    if s[0] == 0 || s[1] == 0 {
+        throw SignalError::length(f"`{what}` input size", 0, "a matrix with at least one row and one column");
+    }
+}
+
+fn direct2(a: List<f64>, sa: [usize; 2], k: List<f64>, sk: [usize; 2]) -> List<f64> {
+    let r = sa[0] + sk[0] - 1;
+    let c = sa[1] + sk[1] - 1;
+    let out = List::filled(r * c, 0.0);
+    for i in 0..sa[0] {
+        for p in 0..sk[0] {
+            let row = (i + p) * c;
+            for j in 0..sa[1] {
+                let x = a[i * sa[1] + j];
+                let o = row + j;
+                for q in 0..sk[1] {
+                    out[o + q] += x * k[p * sk[1] + q];
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fft2_full(a: List<f64>, sa: [usize; 2], k: List<f64>, sk: [usize; 2]) throws (SignalError) -> List<f64> {
+    let r = sa[0] + sk[0] - 1;
+    let c = sa[1] + sk[1] - 1;
+    let fr = next_fast_len(r);
+    let fc = next_fast_len(c);
+    let shape: [usize; 2] = [fr, fc];
+    let pad = |x: List<f64>, s: [usize; 2]| -> (List<f64>, List<f64>) {
+        let re = List::filled(fr * fc, 0.0);
+        for i in 0..s[0] {
+            for j in 0..s[1] {
+                re[i * fc + j] = x[i * s[1] + j];
+            }
+        }
+        (re, List::filled(fr * fc, 0.0))
+    };
+    let (ar, ai) = pad(a, sa);
+    let (kr, ki) = pad(k, sk);
+    for ax in 0..2usize {
+        try along_split(ar, ai, shape, ax, Norm::Backward, false);
+        try along_split(kr, ki, shape, ax, Norm::Backward, false);
+    }
+    for t in 0..ar.len() {
+        let x = ar[t] * kr[t] - ai[t] * ki[t];
+        ai[t] = ar[t] * ki[t] + ai[t] * kr[t];
+        ar[t] = x;
+    }
+    for ax in 0..2usize {
+        try along_split(ar, ai, shape, ax, Norm::Backward, true);
+    }
+    let out = List::filled(r * c, 0.0);
+    for i in 0..r {
+        for j in 0..c {
+            out[i * c + j] = ar[i * fc + j];
+        }
+    }
+    out
+}
+
+/// The 2-d convolution of `a` and kernel `k`, cut to `mode` along both
+/// axes (as SciPy's `convolve2d` with zero boundaries).
+///
+/// ```nabi
+/// use signal::conv::convolve2d;
+/// use core::array::Matrix;
+///
+/// let a: Matrix<f64> = [[1, 2], [3, 4]];
+/// let k: Matrix<f64> = [[1, 1]];
+/// println(try convolve2d(a, k)); // [[1.0, 3.0, 2.0], [3.0, 7.0, 4.0]]
+/// ```
+pub fn convolve2d(a: Matrix<f64>, k: Matrix<f64>, mode: Mode = Mode::Full, method: Method = Method::Auto) throws (SignalError) -> Matrix<f64> {
+    try dims("convolve2d", a);
+    try dims("convolve2d", k);
+    let sa = a.shape();
+    let sk = k.shape();
+    let al = reals(a);
+    let kl = reals(k);
+    let small = sk[0] * sk[1] <= 64 || sa[0] * sa[1] <= 64;
+    let d = match method {
+        Auto => small,
+        Direct => true,
+        Fft => false,
+    };
+    let f = if d { direct2(al, sa, kl, sk) } else { try fft2_full(al, sa, kl, sk) };
+    let r = sa[0] + sk[0] - 1;
+    let c = sa[1] + sk[1] - 1;
+    let size = |n: usize, m: usize, l: usize| -> usize {
+        match mode {
+            Full => l,
+            Same => n,
+            Valid => if n > m { n - m + 1 } else { m - n + 1 },
+        }
+    };
+    let kr = size(sa[0], sk[0], r);
+    let kc = size(sa[1], sk[1], c);
+    let r0 = (r - kr) / 2;
+    let c0 = (c - kc) / 2;
+    let out: List<f64> = List::with_capacity(kr * kc);
+    for i in 0..kr {
+        for j in 0..kc {
+            out.push(f[(r0 + i) * c + c0 + j]);
+        }
+    }
+    Array::view_list(out, [kr, kc])
+}
+
+/// The 2-d cross-correlation: `convolve2d` with `k` flipped on both
+/// axes.
+///
+/// ```nabi
+/// use signal::conv::{correlate2d, Mode};
+/// use core::array::Matrix;
+///
+/// let a: Matrix<f64> = [[1, 2], [3, 4]];
+/// println(try correlate2d(a, a, mode: Mode::Valid)); // [[30.0]]
+/// ```
+pub fn correlate2d(a: Matrix<f64>, k: Matrix<f64>, mode: Mode = Mode::Full, method: Method = Method::Auto) throws (SignalError) -> Matrix<f64> {
+    try dims("correlate2d", k);
+    try convolve2d(a, k[::-1, ::-1], mode, method)
+}

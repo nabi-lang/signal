@@ -1,0 +1,74 @@
+//! Convolution and correlation as operators: `a ⊛ b` (U+229B, circled
+//! asterisk) is the full linear convolution and `a ⋆ b` (U+22C6, star
+//! operator) the full cross-correlation, both at the level of `*`. They
+//! are `convolve` / `correlate` with the defaults, and `convolve2d` /
+//! `correlate2d` on matrices. Input with no samples gives an empty
+//! result, so the operators never throw.
+
+use pkg::conv::{convolve, correlate, convolve2d, correlate2d};
+use core::array::{Array, Matrix, Vector};
+
+/// `a ⊛ b`: the full linear convolution.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let a: Vector<f64> = [1, 2, 3];
+/// let k: Vector<f64> = [1, 1];
+/// println(a ⊛ k); // [1.0, 3.0, 5.0, 3.0]
+/// println(a ⊛ k .* 2.0); // [2.0, 6.0, 10.0, 6.0]: same level as `*`, left to right
+/// ```
+pub trait Convolve<Rhs = Self> {
+    type Output;
+    /// The full convolution of `self` and `rhs`.
+    #[infix("⊛", like = "*")]
+    fn convolve_with(self, rhs: Rhs) -> Output;
+}
+
+/// `a ⋆ b`: the full cross-correlation, lag 0 at index `b.len() - 1`.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let a: Vector<f64> = [0, 1, 2, 0];
+/// let b: Vector<f64> = [1, 2];
+/// println(a ⋆ b); // [0.0, 2.0, 5.0, 2.0, 0.0]
+/// ```
+pub trait Correlate<Rhs = Self> {
+    type Output;
+    /// The full cross-correlation of `self` with `rhs`.
+    #[infix("⋆", like = "*")]
+    fn correlate_with(self, rhs: Rhs) -> Output;
+}
+
+fn empty1() -> Vector<f64> { Array::zeros([0]) }
+
+fn empty2() -> Matrix<f64> { Array::zeros([0, 0]) }
+
+impl Convolve for Vector<f64> {
+    type Output = Vector<f64>;
+    fn convolve_with(self, rhs: Vector<f64>) -> Vector<f64> {
+        try convolve(self, rhs) catch _ { empty1() }
+    }
+}
+
+impl Correlate for Vector<f64> {
+    type Output = Vector<f64>;
+    fn correlate_with(self, rhs: Vector<f64>) -> Vector<f64> {
+        try correlate(self, rhs) catch _ { empty1() }
+    }
+}
+
+impl Convolve for Matrix<f64> {
+    type Output = Matrix<f64>;
+    fn convolve_with(self, rhs: Matrix<f64>) -> Matrix<f64> {
+        try convolve2d(self, rhs) catch _ { empty2() }
+    }
+}
+
+impl Correlate for Matrix<f64> {
+    type Output = Matrix<f64>;
+    fn correlate_with(self, rhs: Matrix<f64>) -> Matrix<f64> {
+        try correlate2d(self, rhs) catch _ { empty2() }
+    }
+}

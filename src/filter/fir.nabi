@@ -1,0 +1,71 @@
+//! FIR design by the window method: the ideal (sinc) impulse response
+//! of the band, times a window, scaled to unit gain at the centre of the
+//! first pass band (as SciPy's `firwin`).
+
+use pkg::SignalError;
+use pkg::filter::Band;
+use pkg::window::{Window, get};
+use core::array::{Array, Vector};
+
+fn sinc(x: f64) -> f64 {
+    if x == 0.0 { 1.0 } else { (f64::PI * x).sin() / (f64::PI * x) }
+}
+
+/// A linear-phase FIR filter of `numtaps` coefficients for `band`
+/// (edges in units of `fs`), windowed by `window` (Hamming by default).
+/// With `scale` the gain is exactly 1 at 0 Hz for low-pass and
+/// band-stop, at Nyquist for high-pass, and at the band centre for
+/// band-pass. High-pass and band-stop need an odd `numtaps` (an even
+/// one has a zero at Nyquist).
+///
+/// ```nabi
+/// use signal::filter::{Band, firwin};
+///
+/// let h = try firwin(5, Band::Lowpass(0.5));
+/// println(h.sum()); // 1.0 (to rounding)
+/// ```
+pub fn firwin(numtaps: usize, band: Band, window: Window = Window::Hamming, scale: bool = true, fs: f64 = 2.0) throws (SignalError) -> Vector<f64> {
+    if numtaps == 0 {
+        throw SignalError::length("`firwin` numtaps", 0, "at least 1 coefficient");
+    }
+    let (lo, hi) = try band.normalized("firwin", fs);
+    let needs_odd = match band {
+        Highpass(_) => true,
+        Bandstop(_, _) => true,
+        _ => false,
+    };
+    if needs_odd && numtaps % 2 == 0 {
+        throw SignalError::length("`firwin` numtaps for a high-pass or band-stop filter", numtaps, f"an odd count, such as {numtaps + 1} (an even one forces zero gain at Nyquist)");
+    }
+    // Pass bands as (left, right) in units of Nyquist.
+    let bands: List<(f64, f64)> = match band {
+        Lowpass(_) => [(0.0, lo)],
+        Highpass(_) => [(lo, 1.0)],
+        Bandpass(_, _) => [(lo, hi)],
+        Bandstop(_, _) => [(0.0, lo), (hi, 1.0)],
+    };
+    let alpha = 0.5 * ((numtaps - 1) as f64);
+    let w = try get(window, numtaps);
+    let h = List::filled(numtaps, 0.0);
+    for i in 0..numtaps {
+        let m = (i as f64) - alpha;
+        let s = 0.0;
+        for (l, r) in bands {
+            s += r * sinc(r * m) - l * sinc(l * m);
+        }
+        h[i] = s * w[i];
+    }
+    if scale {
+        let (l, r) = bands[0];
+        let f = if l == 0.0 { 0.0 } else if r == 1.0 { 1.0 } else { 0.5 * (l + r) };
+        let g = 0.0;
+        for i in 0..numtaps {
+            let m = (i as f64) - alpha;
+            g += h[i] * (f64::PI * m * f).cos();
+        }
+        for i in 0..numtaps {
+            h[i] /= g;
+        }
+    }
+    Array::view_list(h, [numtaps])
+}

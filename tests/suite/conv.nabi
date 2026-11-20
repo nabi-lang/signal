@@ -1,0 +1,156 @@
+// Convolution and correlation: modes, direct against FFT, 2-d, the
+// operators.
+
+use pkg::conv::{convolve, correlate, convolve2d, correlate2d, correlation_lags, Mode, Method};
+use pkg::tests::suite::{expect, close, noise, fails};
+use core::array::{Array, Matrix, Vector};
+
+fn ldiff(a: List<f64>, b: List<f64>) -> f64 {
+    expect(a.len() == b.len(), f"lengths {a.len()} and {b.len()}");
+    let m = 0.0;
+    for i in 0..a.len() {
+        let d = (a[i] - b[i]).abs();
+        if !(d <= m) { m = d; }
+    }
+    m
+}
+
+// The full convolution by its definition.
+fn slow(a: List<f64>, v: List<f64>) -> List<f64> {
+    List::from_fn(a.len() + v.len() - 1, |k| {
+        let s = 0.0;
+        for i in 0..a.len() {
+            if k >= i && k - i < v.len() { s += a[i] * v[k - i]; }
+        }
+        s
+    })
+}
+
+#[test]
+fn modes_and_lengths() {
+    let a: List<f64> = [1.0, 2.0, 3.0, 4.0, 5.0];
+    let v: List<f64> = [1.0, 0.0, -1.0];
+    expect((try! convolve(a, v)).to_list() == [1.0, 2.0, 2.0, 2.0, 2.0, -4.0, -5.0], "full");
+    expect((try! convolve(a, v, mode: Mode::Same)).to_list() == [2.0, 2.0, 2.0, 2.0, -4.0], "same");
+    expect((try! convolve(a, v, mode: Mode::Valid)).to_list() == [2.0, 2.0, 2.0], "valid");
+    // Valid is symmetric in the inputs; same follows the first.
+    expect((try! convolve(v, a, mode: Mode::Valid)).to_list() == [2.0, 2.0, 2.0], "valid swapped");
+    expect((try! convolve(v, a, mode: Mode::Same)).len() == 3, "same swapped");
+    let one: List<f64> = [2.0];
+    expect((try! convolve(a, one)).to_list() == [2.0, 4.0, 6.0, 8.0, 10.0], "scalar kernel");
+}
+
+#[test]
+fn direct_and_fft_agree() {
+    let sizes: List<(usize, usize)> = [(1, 1), (7, 3), (64, 64), (100, 7), (1000, 333), (4097, 129), (3, 5000)];
+    for (n, m) in sizes {
+        let a = noise(n, n as u64);
+        let v = noise(m, 7 + m as u64);
+        let r = slow(a, v);
+        let d = (try! convolve(a, v, method: Method::Direct)).to_list();
+        let f = (try! convolve(a, v, method: Method::Fft)).to_list();
+        let auto = (try! convolve(a, v)).to_list();
+        let scale = (if n < m { n } else { m }) as f64;
+        expect(ldiff(d, r) < 1e-13 * scale, f"direct {n}x{m}");
+        expect(ldiff(f, r) < 1e-12 * scale, f"fft {n}x{m}: {ldiff(f, r)}");
+        expect(ldiff(auto, r) < 1e-12 * scale, f"auto {n}x{m}");
+        for mode in [Mode::Same, Mode::Valid] {
+            let a1 = (try! convolve(a, v, mode: mode, method: Method::Direct)).to_list();
+            let a2 = (try! convolve(a, v, mode: mode, method: Method::Fft)).to_list();
+            expect(ldiff(a1, a2) < 1e-12 * scale, f"{mode:?} {n}x{m}");
+        }
+    }
+}
+
+#[test]
+fn large_direct_runs_in_parallel() {
+    let a = noise(100000, 21);
+    let v = noise(41, 22);
+    let d = (try! convolve(a, v, method: Method::Direct)).to_list();
+    let f = (try! convolve(a, v, method: Method::Fft)).to_list();
+    expect(ldiff(d, f) < 1e-11, "parallel direct = fft");
+    let r = (try! convolve(v, a, method: Method::Direct)).to_list();
+    expect(ldiff(d, r) < 1e-12, "either order");
+}
+
+#[test]
+fn correlation() {
+    let a: List<f64> = [1.0, 2.0, 3.0];
+    let v: List<f64> = [0.0, 1.0, 0.5];
+    // c[k] = sum a[i + k] v[i], lags -2..2.
+    let c = (try! correlate(a, v)).to_list();
+    expect(c == [0.5, 2.0, 3.5, 3.0, 0.0], f"correlate full {c:?}");
+    expect(correlation_lags(3, 3).to_list() == [-2, -1, 0, 1, 2], "lags");
+    expect(correlation_lags(5, 3, mode: Mode::Valid).to_list() == [0, 1, 2], "valid lags");
+    // A delayed copy peaks at its delay.
+    let x = noise(500, 4);
+    let y = List::from_fn(500, |i| if i >= 37 { x[i - 37] } else { 0.0 });
+    let c = (try! correlate(y, x)).to_list();
+    let lags = correlation_lags(500, 500).to_list();
+    let best: usize = 0;
+    for i in 0..c.len() {
+        if c[i] > c[best] { best = i; }
+    }
+    expect(lags[best] == 37, f"delay found at {lags[best]}");
+}
+
+#[test]
+fn two_dimensional() {
+    let a: Matrix<f64> = [[1, 2, 3], [4, 5, 6], [7, 8, 9]];
+    let k: Matrix<f64> = [[0, 1], [1, 0]];
+    let full = try! convolve2d(a, k);
+    expect(full.shape() == [4, 4], "full shape");
+    expect(full.to_list() == [0.0, 1.0, 2.0, 3.0, 1.0, 6.0, 8.0, 6.0, 4.0, 12.0, 14.0, 9.0, 7.0, 8.0, 9.0, 0.0], f"full {full:?}");
+    expect((try! convolve2d(a, k, mode: Mode::Valid)).to_list() == [6.0, 8.0, 12.0, 14.0], "valid");
+    expect((try! convolve2d(a, k, mode: Mode::Same)).shape() == [3, 3], "same");
+    // FFT path against direct on a bigger case.
+    let big = Array::from_fn([40, 50], |i: [usize; 2]| -> f64 { ((i[0] * 13 + i[1] * 7) % 17) as f64 - 8.0 });
+    let ker = Array::from_fn([9, 11], |i: [usize; 2]| -> f64 { ((i[0] * 5 + i[1] * 3) % 7) as f64 - 3.0 });
+    let d = (try! convolve2d(big, ker, method: Method::Direct)).to_list();
+    let f = (try! convolve2d(big, ker, method: Method::Fft)).to_list();
+    expect(ldiff(d, f) < 1e-9, "2-d fft = direct");
+    let c = try! correlate2d(a, a, mode: Mode::Valid);
+    close(c[0, 0], 285.0, 1e-12, "correlate2d valid is the energy");
+}
+
+#[test]
+fn errors() {
+    let empty: List<f64> = [];
+    expect(fails(|| try convolve(empty, [1.0])), "empty input throws");
+    expect(fails(|| try correlate([1.0], empty)), "empty kernel throws");
+    let z: Matrix<f64> = Array::zeros([0, 3]);
+    let k: Matrix<f64> = [[1]];
+    expect(fails(|| try convolve2d(z, k)), "empty matrix throws");
+}
+
+#[test]
+fn operators() {
+    let a: Vector<f64> = [1, 2, 3];
+    let k: Vector<f64> = [1, -1];
+    expect((a ⊛ k).to_list() == [1.0, 1.0, 1.0, -3.0], "convolve operator");
+    expect((a ⋆ k).to_list() == (try! correlate(a, k)).to_list(), "correlate operator");
+    // `⊛` sits at the level of `*`: binds tighter than `.+`, left to right with `.*`.
+    let r = a ⊛ k .+ 1.0;
+    expect(r.to_list() == [2.0, 2.0, 2.0, -2.0], "tighter than .+");
+    let r2 = a ⊛ k .* 2.0;
+    expect(r2.to_list() == [2.0, 2.0, 2.0, -6.0], "left to right with .*");
+    let r3 = a ⊛ k ⊛ k;
+    expect(r3.to_list() == (try! convolve(try! convolve(a, k), k)).to_list(), "chains left");
+    let m: Matrix<f64> = [[1, 2], [3, 4]];
+    let id: Matrix<f64> = [[1]];
+    expect((m ⊛ id).to_list() == m.to_list(), "2-d operator");
+    let empty: Vector<f64> = Array::zeros([0]);
+    expect((a ⊛ empty).len() == 0, "empty gives empty, no throw");
+}
+
+#[test]
+fn operator_precedence() {
+    let a: Vector<f64> = [1, 2];
+    let b: Vector<f64> = [3, 4];
+    // `⋆` at the level of `*`: `a ⋆ b .+ a ⊛ b` is `(a ⋆ b) .+ (a ⊛ b)`.
+    let r = a ⋆ b .+ a ⊛ b;
+    expect(r.to_list() == [7.0, 21.0, 14.0], f"mixed {r:?}");
+    // Correlating with itself is symmetric about lag 0.
+    let c = (b ⋆ b).to_list();
+    expect(c == [12.0, 25.0, 12.0], "autocorrelation");
+}

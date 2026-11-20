@@ -1,0 +1,59 @@
+// Every error names the argument, what it got and what to pass.
+
+use pkg::SignalError;
+use pkg::fft::{fft, Plan};
+use pkg::filter::{Band, butter, firwin, lfilter, sosfilt, filtfilt};
+use pkg::spectral::welch;
+use pkg::tests::suite::{expect, error_of, message};
+use pkg::window::hann;
+use core::array::Matrix;
+
+fn says(m: str, parts: List<str>) {
+    for p in parts {
+        expect(m.contains(p), f"message {m:?} lacks {p:?}");
+    }
+}
+
+#[test]
+fn length_errors() {
+    says(message(|| try fft(List::filled(0, 0.0))), ["`fft` length", "got 0", "at least 1"]);
+    says(message(|| try hann(0)), ["`hann` length", "pass `m >= 1`"]);
+    let p = try! Plan::new(8);
+    says(message(|| try p.forward_split(List::filled(4, 0.0), List::filled(4, 0.0))), ["got 4", "Plan::new(4)"]);
+    says(message(|| try firwin(8, Band::Bandstop(0.2, 0.3))), ["odd", "9"]);
+    says(message(|| try filtfilt([1.0, 1.0], [1.0], [1.0, 2.0])), ["padlen", "at most 1"]);
+    says(message(|| try welch([1.0, 2.0, 3.0], noverlap: 5)), ["noverlap", "less than nperseg"]);
+    match error_of(|| try fft(List::filled(0, 0.0))) {
+        e: SignalError => match e {
+            Length { what, got, need } => expect(got == 0, "got field"),
+            _ => expect(false, "Length variant"),
+        },
+        none => expect(false, "threw"),
+    }
+}
+
+#[test]
+fn cutoff_errors() {
+    says(message(|| try butter(4, Band::Lowpass(1.2))), ["band edge", "got 1.2", "fs / 2 = 1", "pass `fs:`"]);
+    says(message(|| try butter(4, Band::Lowpass(600.0), fs: 1000.0)), ["got 600", "fs / 2 = 500"]);
+    says(message(|| try butter(4, Band::Bandpass(0.5, 0.3))), ["low edge", "below the high edge"]);
+    match error_of(|| try butter(4, Band::Highpass(-1.0))) {
+        e: SignalError => expect(e is SignalError && f"{e:?}".contains("Cutoff"), "Cutoff variant"),
+        none => expect(false, "threw"),
+    }
+}
+
+#[test]
+fn unstable_errors() {
+    says(message(|| try lfilter([1.0], [1.0, 0.0, 1.21], [1.0])), ["unstable", "radius 1.1", "sosfilt"]);
+    let sos: Matrix<f64> = [[1, 0, 0, 1, 0, 4]];
+    says(message(|| try sosfilt(sos, [1.0])), ["section 0", "unstable", "radius 2"]);
+}
+
+#[test]
+fn value_errors() {
+    says(message(|| try lfilter([1.0], [0.0, 1.0], [1.0])), ["a[0]", "non-zero"]);
+    let wide: Matrix<f64> = [[1, 2, 3]];
+    says(message(|| try sosfilt(wide, [1.0])), ["shape", "[n, 6]"]);
+    says(message(|| try welch([1.0], fs: -1.0)), ["fs", "fs > 0"]);
+}

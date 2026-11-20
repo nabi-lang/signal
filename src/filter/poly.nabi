@@ -1,0 +1,129 @@
+// Polynomials with real coefficients, highest power first (as NumPy):
+// evaluation, roots, expansion from roots.
+
+use core::num::Complex;
+
+/// `c` at `z` by Horner's rule.
+pub(pkg) fn eval(c: List<f64>, z: Complex<f64>) -> Complex<f64> {
+    let acc = Complex { re: 0.0, im: 0.0 };
+    for v in c {
+        acc = acc * z + v;
+    }
+    acc
+}
+
+/// The monic polynomial with roots `r`, highest power first.
+pub(pkg) fn expand(r: List<Complex<f64>>) -> List<Complex<f64>> {
+    let c: List<Complex<f64>> = [Complex { re: 1.0, im: 0.0 }];
+    for z in r {
+        c.push(Complex { re: 0.0, im: 0.0 });
+        let k = c.len() - 1;
+        while k > 0 {
+            c[k] = c[k] - z * c[k - 1];
+            k -= 1;
+        }
+    }
+    c
+}
+
+/// The real parts of `expand(r)`: the coefficients when `r` is closed
+/// under conjugation.
+pub(pkg) fn expand_real(r: List<Complex<f64>>) -> List<f64> {
+    let e = expand(r);
+    List::from_fn(e.len(), |i| e[i].re)
+}
+
+/// The roots of `c` (Aberth-Ehrlich iteration, cubic convergence,
+/// started on a circle of the roots' geometric-mean radius). Leading
+/// zeros are dropped; trailing ones give roots at 0. Accurate to about
+/// eps times the root's condition number.
+pub(pkg) fn roots(c: List<f64>) -> List<Complex<f64>> {
+    let s: usize = 0;
+    while s < c.len() && c[s] == 0.0 { s += 1; }
+    let e = c.len();
+    while e > s && c[e - 1] == 0.0 { e -= 1; }
+    let out: List<Complex<f64>> = List::new();
+    for _ in e..c.len() {
+        out.push(Complex { re: 0.0, im: 0.0 });
+    }
+    if e <= s + 1 { return out; }
+    let lead = c[s];
+    let p = List::from_fn(e - s, |i| c[s + i] / lead);
+    let d = p.len() - 1;
+    let dp = List::from_fn(d, |i| p[i] * ((d - i) as f64));
+    let r = p[d].abs().pow(1.0 / (d as f64));
+    let r = if r > 0.0 && r.is_finite() { r } else { 1.0 };
+    for z in aberth(d, |z| (eval(p, z), eval(dp, z)), r) {
+        out.push(z);
+    }
+    out
+}
+
+/// The `d` roots of the polynomial `f` evaluates (value and derivative),
+/// by Aberth-Ehrlich iteration from a circle of radius `r`, made exactly
+/// closed under conjugation (the polynomial is real).
+pub(pkg) fn aberth(d: usize, f: fn(Complex<f64>) -> (Complex<f64>, Complex<f64>), r: f64) -> List<Complex<f64>> {
+    let z: List<Complex<f64>> = List::from_fn(d, |k| {
+        let t = 2.0 * f64::PI * (k as f64) / (d as f64) + 0.4;
+        Complex { re: r * t.cos(), im: r * t.sin() }
+    });
+    for _ in 0..500 {
+        let moved = 0.0;
+        for k in 0..d {
+            let (pv, dv) = f(z[k]);
+            if pv.re == 0.0 && pv.im == 0.0 { continue; }
+            let ratio = pv / dv;
+            let sum = Complex { re: 0.0, im: 0.0 };
+            for j in 0..d {
+                if j != k {
+                    sum = sum + (z[k] - z[j]).recip();
+                }
+            }
+            let w = ratio / (1.0 - ratio * sum);
+            if w.is_nan() { continue; }
+            z[k] = z[k] - w;
+            let rel = w.abs() / (z[k].abs() + 1e-300);
+            if rel > moved { moved = rel; }
+        }
+        if moved < 1e-16 { break; }
+    }
+    symmetric(z)
+}
+
+// Roots near the axis made real, the others paired with exact conjugates.
+fn symmetric(z: List<Complex<f64>>) -> List<Complex<f64>> {
+    let d = z.len();
+    let used = List::filled(d, false);
+    let out: List<Complex<f64>> = List::new();
+    for k in 0..d {
+        if used[k] { continue; }
+        used[k] = true;
+        let tol = 1e-12 * (z[k].abs() + 1e-300);
+        if z[k].im.abs() <= tol {
+            out.push(Complex { re: z[k].re, im: 0.0 });
+            continue;
+        }
+        // The partner: the unused root nearest the conjugate.
+        let best: usize? = none;
+        let bd = f64::INFINITY;
+        for j in 0..d {
+            if !used[j] {
+                let dist = (z[j] - z[k].conj()).abs();
+                if dist < bd {
+                    bd = dist;
+                    best = j;
+                }
+            }
+        }
+        match best {
+            j: usize => {
+                used[j] = true;
+                let a = Complex { re: 0.5 * (z[k].re + z[j].re), im: 0.5 * (z[k].im.abs() + z[j].im.abs()) };
+                out.push(a);
+                out.push(a.conj());
+            },
+            none => out.push(Complex { re: z[k].re, im: 0.0 }),
+        }
+    }
+    out
+}

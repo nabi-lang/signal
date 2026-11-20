@@ -1,0 +1,73 @@
+//! Spectral estimation: periodograms averaged over segments (Welch), the
+//! short-time Fourier transform and its inverse, spectrograms, and the
+//! analytic signal. Defaults follow SciPy's `scipy.signal`.
+
+pub mod analytic;
+pub mod frames;
+pub mod psd;
+
+pub use analytic::{hilbert, envelope};
+pub use frames::{stft, istft, spectrogram, Stft, Spectrogram};
+pub use psd::{welch, periodogram, Spectrum, Scaling};
+
+use pkg::SignalError;
+use pkg::fft::fit;
+use pkg::fft::real::RealPlan;
+use pkg::filter::resample::{Detrend, remove};
+use pkg::window::{Window, get};
+
+/// The segment plan shared by `welch`, `stft` and `spectrogram`.
+pub(pkg) struct Segments {
+    pub(pkg) nperseg: usize;
+    pub(pkg) step: usize;
+    pub(pkg) nfft: usize;
+    pub(pkg) win: List<f64>;
+}
+
+/// Check and fill in the segment parameters for a signal of `n`
+/// samples: `nperseg` shrinks to `n` when longer; `noverlap` defaults
+/// to `half(nperseg)`.
+pub(pkg) fn plan(what: str, n: usize, window: Window, nperseg: usize, noverlap: usize?, nfft: usize?, half: fn(usize) -> usize) throws (SignalError) -> Segments {
+    if n == 0 {
+        throw SignalError::length(f"`{what}` signal length", 0, "at least 1 sample");
+    }
+    if nperseg == 0 {
+        throw SignalError::length(f"`{what}` nperseg", 0, "at least 1 sample per segment");
+    }
+    let nperseg = match window {
+        Custom(v) => v.len(),
+        _ => if nperseg > n { n } else { nperseg },
+    };
+    let noverlap = noverlap ?? half(nperseg);
+    if noverlap >= nperseg {
+        throw SignalError::length(f"`{what}` noverlap", noverlap, f"less than nperseg = {nperseg} (half of it is usual)");
+    }
+    let nfft = nfft ?? nperseg;
+    if nfft < nperseg {
+        throw SignalError::length(f"`{what}` nfft", nfft, f"at least nperseg = {nperseg} (it zero-pads each segment)");
+    }
+    let win = try get(window, nperseg, sym: false);
+    Segments { nperseg: nperseg, step: nperseg - noverlap, nfft: nfft, win: win.to_list() }
+}
+
+impl Segments {
+    /// The number of whole segments in `n` samples.
+    pub(pkg) fn count(self, n: usize) -> usize {
+        if n < self.nperseg { return 0; }
+        (n - self.nperseg) / self.step + 1
+    }
+
+    /// The windowed, detrended spectrum of segment `k` of `x`.
+    pub(pkg) fn spectrum(self, p: RealPlan, x: List<f64>, k: usize, detrend: Detrend?) throws (SignalError) -> (List<f64>, List<f64>) {
+        let start = k * self.step;
+        let seg = List::from_fn(self.nperseg, |i| x[start + i]);
+        let seg = match detrend {
+            d: Detrend => remove(seg, d),
+            none => seg,
+        };
+        for i in 0..self.nperseg {
+            seg[i] *= self.win[i];
+        }
+        try p.forward_split(fit(seg, self.nfft))
+    }
+}

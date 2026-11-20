@@ -1,0 +1,141 @@
+// Between the public `Array` types and the split real / imaginary
+// lists the FFT kernels run on in place. Inputs are copied (a kernel
+// overwrites its lists); outputs share the kernels' fresh lists.
+
+use core::array::{Array, Vector};
+use core::num::Complex;
+use linalg::AsVector;
+
+/// Real and imaginary parts of `x` in row-major order.
+pub(pkg) fn split<const N: usize>(x: Array<Complex<f64>, N>) -> (List<f64>, List<f64>) {
+    // Indexing the shared list is several times faster than walking
+    // an array of structs.
+    let xs = x.as_list() ?? x.to_list();
+    let n = xs.len();
+    let re = List::filled(n, 0.0);
+    let im = List::filled(n, 0.0);
+    for i in 0..n {
+        re[i] = xs[i].re;
+        im[i] = xs[i].im;
+    }
+    (re, im)
+}
+
+/// The rank-1 complex array of `re` and `im`.
+pub(pkg) fn join(re: List<f64>, im: List<f64>) -> Vector<Complex<f64>> {
+    join_shape(re, im, [re.len()])
+}
+
+/// The complex array of `shape` from `re` and `im` in row-major order.
+pub(pkg) fn join_shape<const N: usize>(re: List<f64>, im: List<f64>, shape: [usize; N]) -> Array<Complex<f64>, N> {
+    let out: List<Complex<f64>> = List::with_capacity(re.len());
+    for i in 0..re.len() {
+        out.push(Complex { re: re[i], im: im[i] });
+    }
+    Array::view_list(out, shape)
+}
+
+/// The elements of a real array in row-major order, as a new list.
+pub(pkg) fn reals<const N: usize>(x: Array<f64, N>) -> List<f64> { x.to_list() }
+
+/// The rank-1 array sharing the buffer of `xs`.
+pub(pkg) fn vector(xs: List<f64>) -> Vector<f64> {
+    Array::view_list(xs, [xs.len()])
+}
+
+/// A signal the FFT functions take: a real or complex `Vector` or
+/// `List`, of `f64` or `f32`. Real input becomes complex with a zero
+/// imaginary part; `f32` widens to `f64`.
+pub trait Samples {
+    /// The real and imaginary parts as two lists of `f64`.
+    fn to_split(self) -> (List<f64>, List<f64>);
+}
+
+impl Samples for Vector<Complex<f64>> {
+    fn to_split(self) -> (List<f64>, List<f64>) { split(self) }
+}
+
+impl Samples for Vector<f64> {
+    fn to_split(self) -> (List<f64>, List<f64>) {
+        let re = reals(self);
+        (re, List::filled(re.len(), 0.0))
+    }
+}
+
+impl Samples for Vector<Complex<f32>> {
+    fn to_split(self) -> (List<f64>, List<f64>) {
+        (List::from_fn(self.len(), |i| self[i].re as f64), List::from_fn(self.len(), |i| self[i].im as f64))
+    }
+}
+
+impl Samples for Vector<f32> {
+    fn to_split(self) -> (List<f64>, List<f64>) {
+        (self.to_reals(), List::filled(self.len(), 0.0))
+    }
+}
+
+impl Samples for List<Complex<f64>> {
+    fn to_split(self) -> (List<f64>, List<f64>) {
+        (List::from_fn(self.len(), |i| self[i].re), List::from_fn(self.len(), |i| self[i].im))
+    }
+}
+
+impl Samples for List<f64> {
+    fn to_split(self) -> (List<f64>, List<f64>) {
+        (self.clone(), List::filled(self.len(), 0.0))
+    }
+}
+
+/// A real signal: anything that reads as a vector of `f64`
+/// (`linalg::AsVector<f64>`): a `Vector` or `List` of `f64`, `f32`,
+/// `i64`, `i32` or `usize`, a fixed array, an `i64` range.
+///
+/// ```nabi
+/// let xs: List<i64> = [1, 2, 3];
+/// let a = try signal::convolve(xs, [1.0, 1.0]);
+/// let b = try signal::convolve(1..4, [1f32, 1f32]);
+/// assert(a == b && a.to_list() == [1.0, 3.0, 5.0, 3.0]);
+/// ```
+pub trait RealSamples {
+    /// The samples as a new list of `f64`.
+    fn to_reals(self) -> List<f64>;
+}
+
+impl<X: AsVector<f64>> RealSamples for X {
+    fn to_reals(self) -> List<f64> {
+        let v: Vector<f64> = self.as_vector();
+        v.to_list()
+    }
+}
+
+/// `x` as a complex array with zero imaginary parts.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [1, 2];
+/// println(signal::complex(x)); // [Complex { re: 1.0, im: 0.0 }, Complex { re: 2.0, im: 0.0 }]
+/// ```
+pub fn complex<const N: usize>(x: Array<f64, N>) -> Array<Complex<f64>, N> {
+    x.map(|v: f64| -> Complex<f64> { Complex { re: v, im: 0.0 } })
+}
+
+/// The modulus of each element: `|z|`.
+pub fn abs<const N: usize>(x: Array<Complex<f64>, N>) -> Array<f64, N> {
+    x.map(|z: Complex<f64>| -> f64 { z.abs() })
+}
+
+/// The real part of each element.
+pub fn real<const N: usize>(x: Array<Complex<f64>, N>) -> Array<f64, N> {
+    x.map(|z: Complex<f64>| -> f64 { z.re })
+}
+
+/// The imaginary part of each element.
+pub fn imag<const N: usize>(x: Array<Complex<f64>, N>) -> Array<f64, N> {
+    x.map(|z: Complex<f64>| -> f64 { z.im })
+}
+
+/// The argument of each element, in `(-pi, pi]`.
+pub fn angle<const N: usize>(x: Array<Complex<f64>, N>) -> Array<f64, N> {
+    x.map(|z: Complex<f64>| -> f64 { z.arg() })
+}

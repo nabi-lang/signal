@@ -1,0 +1,109 @@
+// Tests: transforms against an O(n^2) DFT and closed forms, filters
+// against known responses, windows against their formulas, errors.
+
+mod conv;
+mod errors;
+mod fft;
+mod filter;
+mod spectral;
+mod syntax;
+mod window;
+
+use pkg::SignalError;
+use core::array::{Array, Vector};
+use core::num::Complex;
+use std::random::{Rng, Xoshiro256PlusPlus};
+
+/// Panic with `what` unless `ok`.
+pub fn expect(ok: bool, what: str) {
+    if !ok { panic(f"check failed: {what}"); }
+}
+
+/// Panic unless `|a - b| <= tol`.
+pub fn close(a: f64, b: f64, tol: f64, what: str) {
+    if !((a - b).abs() <= tol) { panic(f"{what}: {a} != {b} (tol {tol})"); }
+}
+
+/// `n` uniform values in [-1, 1) from `seed`.
+pub fn noise(n: usize, seed: u64) -> List<f64> {
+    let g = Xoshiro256PlusPlus::seed(seed);
+    List::from_fn(n, [ref g] |_| g.uniform(-1.0, 1.0))
+}
+
+/// `n` complex values with uniform parts in [-1, 1).
+pub fn cnoise(n: usize, seed: u64) -> Vector<Complex<f64>> {
+    let g = Xoshiro256PlusPlus::seed(seed);
+    let xs: List<Complex<f64>> = List::from_fn(n, [ref g] |_| Complex { re: g.uniform(-1.0, 1.0), im: g.uniform(-1.0, 1.0) });
+    Array::from_list(xs, [n])
+}
+
+/// The DFT by its definition, O(n^2), angles reduced exactly.
+pub fn slow_dft(x: Vector<Complex<f64>>, sign: f64) -> Vector<Complex<f64>> {
+    let n = x.len();
+    let xs = x.to_list();
+    let out: List<Complex<f64>> = List::with_capacity(n);
+    for k in 0..n {
+        let acc = Complex { re: 0.0, im: 0.0 };
+        for j in 0..n {
+            let t = 2.0 * f64::PI * (((j * k) % n) as f64) / (n as f64);
+            acc = acc + xs[j] * Complex { re: t.cos(), im: sign * t.sin() };
+        }
+        out.push(acc);
+    }
+    Array::from_list(out, [n])
+}
+
+/// The largest `|a_i - b_i|`.
+pub fn cdiff(a: Vector<Complex<f64>>, b: Vector<Complex<f64>>) -> f64 {
+    expect(a.len() == b.len(), f"lengths {a.len()} and {b.len()}");
+    let m = 0.0;
+    let al = a.to_list();
+    let bl = b.to_list();
+    for i in 0..al.len() {
+        let d = (al[i] - bl[i]).abs();
+        if !(d <= m) { m = d; }
+    }
+    m
+}
+
+/// The largest `|a_i - b_i|` of real vectors.
+pub fn rdiff(a: Vector<f64>, b: Vector<f64>) -> f64 {
+    expect(a.len() == b.len(), f"lengths {a.len()} and {b.len()}");
+    let m = 0.0;
+    let al = a.to_list();
+    let bl = b.to_list();
+    for i in 0..al.len() {
+        let d = (al[i] - bl[i]).abs();
+        if !(d <= m) { m = d; }
+    }
+    m
+}
+
+/// The largest `|z_i|`.
+pub fn cmax(a: Vector<Complex<f64>>) -> f64 {
+    let m = 0.0;
+    for z in a {
+        if z.abs() > m { m = z.abs(); }
+    }
+    m
+}
+
+/// Whether `f` throws.
+pub fn fails<T>(f: fn() throws -> T) -> bool {
+    try f() catch _ { return true; };
+    false
+}
+
+/// The error `f` throws, or `none`.
+pub fn error_of<T>(f: fn() throws (SignalError) -> T) -> SignalError? {
+    try f() catch e: SignalError { return e; };
+    none
+}
+
+/// The message of the error `f` throws ("" when it does not throw).
+pub fn message<T>(f: fn() throws (SignalError) -> T) -> str {
+    match error_of(f) {
+        e: SignalError => f"{e}",
+        none => "",
+    }
+}

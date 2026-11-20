@@ -1,0 +1,479 @@
+// Stockham autosort FFT (Stockham 1966; the form of Govindaraju et al.,
+// "High performance discrete Fourier transforms on graphics processors")
+// over split real / imaginary buffers. Pass `s` of radix `r` reads
+// `x[j + q m]` (m = n / r) and writes `y[(j / ns) ns r + j % ns + q ns]`,
+// so the output is in natural order with no bit reversal. Radices 4, 2,
+// 3 and 5 have their own butterflies, other primes up to `MAX_RADIX` a
+// direct O(r^2) one. Every twiddle is computed on its own by `cis`, so
+// the error does not grow with the pass count: about eps log2(n) rms.
+
+/// Largest prime factor done by a direct butterfly; a length with a
+/// larger one goes to Bluestein.
+pub(pkg) const MAX_RADIX: usize = 61;
+
+/// One pass: radix `r` over runs of `ns` points already combined.
+pub(pkg) struct Pass {
+    pub(pkg) r: usize;
+    pub(pkg) ns: usize;
+    // Twiddle `(q - 1) * ns + k` is exp(-2 pi i q k / (ns r)).
+    twr: List<f64>;
+    twi: List<f64>;
+    // Generic radix: cos / -sin of 2 pi j / r.
+    cr: List<f64>;
+    ci: List<f64>;
+}
+
+/// The passes of one length, with scratch.
+pub(pkg) struct Stockham {
+    pub(pkg) n: usize;
+    passes: List<Pass>;
+    wr: List<f64>;
+    wi: List<f64>;
+    // Generic-radix butterfly scratch.
+    vr: List<f64>;
+    vi: List<f64>;
+}
+
+/// `(cos, sin)` of `2 pi j / l`, reduced to the first octant with
+/// integer arithmetic so large `j / l` lose nothing.
+pub(pkg) fn cis(j: usize, l: usize) -> (f64, f64) {
+    let j = j % l;
+    let q = (4 * j) / l;
+    let rj = 4 * j - q * l;
+    let lf = l as f64;
+    let (c, s) = if 2 * rj <= l {
+        let t = f64::PI * (rj as f64) / (2.0 * lf);
+        (t.cos(), t.sin())
+    } else {
+        let t = f64::PI * ((l - rj) as f64) / (2.0 * lf);
+        (t.sin(), t.cos())
+    };
+    match q {
+        0 => (c, s),
+        1 => (-s, c),
+        2 => (-c, -s),
+        _ => (s, -c),
+    }
+}
+
+/// The radices of `n` in pass order (4s first, then 2, 3, 5, larger
+/// primes); `none` when a prime factor exceeds `MAX_RADIX`.
+pub(pkg) fn factor(n: usize) -> List<usize>? {
+    let out: List<usize> = List::new();
+    let m = n;
+    while m % 4 == 0 {
+        out.push(4);
+        m /= 4;
+    }
+    if m % 2 == 0 {
+        out.push(2);
+        m /= 2;
+    }
+    let p: usize = 3;
+    while m > 1 {
+        if p * p > m {
+            if m > MAX_RADIX { return none; }
+            out.push(m);
+            break;
+        }
+        while m % p == 0 {
+            if p > MAX_RADIX { return none; }
+            out.push(p);
+            m /= p;
+        }
+        p += 2;
+    }
+    out
+}
+
+impl Stockham {
+    /// The plan for `n`; `n` must factor by `factor`.
+    pub(pkg) fn new(n: usize, radices: List<usize>) -> Stockham {
+        let passes: List<Pass> = List::new();
+        let ns: usize = 1;
+        let vmax: usize = 0;
+        for r in radices {
+            let l = ns * r;
+            let twr = List::filled((r - 1) * ns, 1.0);
+            let twi = List::filled((r - 1) * ns, 0.0);
+            for q in 1..r {
+                for k in 0..ns {
+                    let (c, s) = cis(q * k, l);
+                    twr[(q - 1) * ns + k] = c;
+                    twi[(q - 1) * ns + k] = -s;
+                }
+            }
+            let cr: List<f64> = List::new();
+            let ci: List<f64> = List::new();
+            if r > 5 {
+                for j in 0..r {
+                    let (c, s) = cis(j, r);
+                    cr.push(c);
+                    ci.push(-s);
+                }
+                if r > vmax { vmax = r; }
+            }
+            passes.push(Pass { r: r, ns: ns, twr: twr, twi: twi, cr: cr, ci: ci });
+            ns = l;
+        }
+        Stockham {
+            n: n,
+            passes: passes,
+            wr: List::filled(n, 0.0),
+            wi: List::filled(n, 0.0),
+            vr: List::filled(2 * vmax, 0.0),
+            vi: List::filled(2 * vmax, 0.0),
+        }
+    }
+
+    /// The forward transform of `(xr, xi)` in place (the first `n`
+    /// items). The inverse, unscaled, is this with the two swapped.
+    pub(pkg) fn run(self, xr: List<f64>, xi: List<f64>) {
+        let n = self.n;
+        if n <= 1 { return; }
+        let ar = xr;
+        let ai = xi;
+        let br = self.wr;
+        let bi = self.wi;
+        for p in self.passes {
+            match p.r {
+                4 => pass4(p, n, ar, ai, br, bi),
+                2 => pass2(p, n, ar, ai, br, bi),
+                3 => pass3(p, n, ar, ai, br, bi),
+                5 => pass5(p, n, ar, ai, br, bi),
+                _ => passg(p, n, ar, ai, br, bi, self.vr, self.vi),
+            }
+            let tr = ar;
+            let ti = ai;
+            ar = br;
+            ai = bi;
+            br = tr;
+            bi = ti;
+        }
+        if self.passes.len() % 2 == 1 {
+            for i in 0..n {
+                xr[i] = ar[i];
+                xi[i] = ai[i];
+            }
+        }
+    }
+}
+
+fn pass2(p: Pass, n: usize, xr: List<f64>, xi: List<f64>, yr: List<f64>, yi: List<f64>) {
+    let ns = p.ns;
+    let m = n / 2;
+    if ns == 1 {
+        for j in 0..m {
+            let ar = xr[j];
+            let ai = xi[j];
+            let br = xr[j + m];
+            let bi = xi[j + m];
+            yr[2 * j] = ar + br;
+            yi[2 * j] = ai + bi;
+            yr[2 * j + 1] = ar - br;
+            yi[2 * j + 1] = ai - bi;
+        }
+        return;
+    }
+    let twr = p.twr;
+    let twi = p.twi;
+    for b in 0..m / ns {
+        let ji = b * ns;
+        let jo = b * ns * 2;
+        for k in 0..ns {
+            let i = ji + k;
+            let o = jo + k;
+            let ar = xr[i];
+            let ai = xi[i];
+            let ur = xr[i + m];
+            let ui = xi[i + m];
+            let wr = twr[k];
+            let wi = twi[k];
+            let br = ur * wr - ui * wi;
+            let bi = ur * wi + ui * wr;
+            yr[o] = ar + br;
+            yi[o] = ai + bi;
+            yr[o + ns] = ar - br;
+            yi[o + ns] = ai - bi;
+        }
+    }
+}
+
+fn pass4(p: Pass, n: usize, xr: List<f64>, xi: List<f64>, yr: List<f64>, yi: List<f64>) {
+    let ns = p.ns;
+    let m = n / 4;
+    if ns == 1 {
+        for j in 0..m {
+            let a0r = xr[j];
+            let a0i = xi[j];
+            let a1r = xr[j + m];
+            let a1i = xi[j + m];
+            let a2r = xr[j + 2 * m];
+            let a2i = xi[j + 2 * m];
+            let a3r = xr[j + 3 * m];
+            let a3i = xi[j + 3 * m];
+            let t0r = a0r + a2r;
+            let t0i = a0i + a2i;
+            let t1r = a0r - a2r;
+            let t1i = a0i - a2i;
+            let t2r = a1r + a3r;
+            let t2i = a1i + a3i;
+            // (a1 - a3) * -i
+            let t3r = a1i - a3i;
+            let t3i = a3r - a1r;
+            let o = 4 * j;
+            yr[o] = t0r + t2r;
+            yi[o] = t0i + t2i;
+            yr[o + 1] = t1r + t3r;
+            yi[o + 1] = t1i + t3i;
+            yr[o + 2] = t0r - t2r;
+            yi[o + 2] = t0i - t2i;
+            yr[o + 3] = t1r - t3r;
+            yi[o + 3] = t1i - t3i;
+        }
+        return;
+    }
+    let twr = p.twr;
+    let twi = p.twi;
+    for b in 0..m / ns {
+        let ji = b * ns;
+        let jo = b * ns * 4;
+        for k in 0..ns {
+            let i = ji + k;
+            let o = jo + k;
+            let a0r = xr[i];
+            let a0i = xi[i];
+            let ur = xr[i + m];
+            let ui = xi[i + m];
+            let w1r = twr[k];
+            let w1i = twi[k];
+            let a1r = ur * w1r - ui * w1i;
+            let a1i = ur * w1i + ui * w1r;
+            let ur = xr[i + 2 * m];
+            let ui = xi[i + 2 * m];
+            let w2r = twr[ns + k];
+            let w2i = twi[ns + k];
+            let a2r = ur * w2r - ui * w2i;
+            let a2i = ur * w2i + ui * w2r;
+            let ur = xr[i + 3 * m];
+            let ui = xi[i + 3 * m];
+            let w3r = twr[2 * ns + k];
+            let w3i = twi[2 * ns + k];
+            let a3r = ur * w3r - ui * w3i;
+            let a3i = ur * w3i + ui * w3r;
+            let t0r = a0r + a2r;
+            let t0i = a0i + a2i;
+            let t1r = a0r - a2r;
+            let t1i = a0i - a2i;
+            let t2r = a1r + a3r;
+            let t2i = a1i + a3i;
+            let t3r = a1i - a3i;
+            let t3i = a3r - a1r;
+            yr[o] = t0r + t2r;
+            yi[o] = t0i + t2i;
+            yr[o + ns] = t1r + t3r;
+            yi[o + ns] = t1i + t3i;
+            yr[o + 2 * ns] = t0r - t2r;
+            yi[o + 2 * ns] = t0i - t2i;
+            yr[o + 3 * ns] = t1r - t3r;
+            yi[o + 3 * ns] = t1i - t3i;
+        }
+    }
+}
+
+// sin(2 pi / 3)
+const S3: f64 = 0.86602540378443864676372317075293618;
+
+fn pass3(p: Pass, n: usize, xr: List<f64>, xi: List<f64>, yr: List<f64>, yi: List<f64>) {
+    let ns = p.ns;
+    let m = n / 3;
+    let twr = p.twr;
+    let twi = p.twi;
+    for b in 0..m / ns {
+        let ji = b * ns;
+        let jo = b * ns * 3;
+        for k in 0..ns {
+            let i = ji + k;
+            let o = jo + k;
+            let a0r = xr[i];
+            let a0i = xi[i];
+            let a1r = xr[i + m];
+            let a1i = xi[i + m];
+            let a2r = xr[i + 2 * m];
+            let a2i = xi[i + 2 * m];
+            if ns > 1 {
+                let w1r = twr[k];
+                let w1i = twi[k];
+                let w2r = twr[ns + k];
+                let w2i = twi[ns + k];
+                let t = a1r * w1r - a1i * w1i;
+                a1i = a1r * w1i + a1i * w1r;
+                a1r = t;
+                let t = a2r * w2r - a2i * w2i;
+                a2i = a2r * w2i + a2i * w2r;
+                a2r = t;
+            }
+            let sr = a1r + a2r;
+            let si = a1i + a2i;
+            let dr = a1r - a2r;
+            let di = a1i - a2i;
+            let mr = a0r - 0.5 * sr;
+            let mi = a0i - 0.5 * si;
+            yr[o] = a0r + sr;
+            yi[o] = a0i + si;
+            // m -/+ i s3 d
+            yr[o + ns] = mr + S3 * di;
+            yi[o + ns] = mi - S3 * dr;
+            yr[o + 2 * ns] = mr - S3 * di;
+            yi[o + 2 * ns] = mi + S3 * dr;
+        }
+    }
+}
+
+// cos / sin of 2 pi / 5 and 4 pi / 5.
+const C51: f64 = 0.30901699437494742410229341718281906;
+const C52: f64 = -0.80901699437494742410229341718281906;
+const S51: f64 = 0.95105651629515357211643933337938214;
+const S52: f64 = 0.58778525229247312916870595463907277;
+
+fn pass5(p: Pass, n: usize, xr: List<f64>, xi: List<f64>, yr: List<f64>, yi: List<f64>) {
+    let ns = p.ns;
+    let m = n / 5;
+    let twr = p.twr;
+    let twi = p.twi;
+    for b in 0..m / ns {
+        let ji = b * ns;
+        let jo = b * ns * 5;
+        for k in 0..ns {
+            let i = ji + k;
+            let o = jo + k;
+            let a0r = xr[i];
+            let a0i = xi[i];
+            let a1r = xr[i + m];
+            let a1i = xi[i + m];
+            let a2r = xr[i + 2 * m];
+            let a2i = xi[i + 2 * m];
+            let a3r = xr[i + 3 * m];
+            let a3i = xi[i + 3 * m];
+            let a4r = xr[i + 4 * m];
+            let a4i = xi[i + 4 * m];
+            if ns > 1 {
+                let t = a1r * twr[k] - a1i * twi[k];
+                a1i = a1r * twi[k] + a1i * twr[k];
+                a1r = t;
+                let t = a2r * twr[ns + k] - a2i * twi[ns + k];
+                a2i = a2r * twi[ns + k] + a2i * twr[ns + k];
+                a2r = t;
+                let t = a3r * twr[2 * ns + k] - a3i * twi[2 * ns + k];
+                a3i = a3r * twi[2 * ns + k] + a3i * twr[2 * ns + k];
+                a3r = t;
+                let t = a4r * twr[3 * ns + k] - a4i * twi[3 * ns + k];
+                a4i = a4r * twi[3 * ns + k] + a4i * twr[3 * ns + k];
+                a4r = t;
+            }
+            let t1r = a1r + a4r;
+            let t1i = a1i + a4i;
+            let t2r = a2r + a3r;
+            let t2i = a2i + a3i;
+            let d1r = a1r - a4r;
+            let d1i = a1i - a4i;
+            let d2r = a2r - a3r;
+            let d2i = a2i - a3i;
+            let b1r = a0r + C51 * t1r + C52 * t2r;
+            let b1i = a0i + C51 * t1i + C52 * t2i;
+            let b2r = a0r + C52 * t1r + C51 * t2r;
+            let b2i = a0i + C52 * t1i + C51 * t2i;
+            let e1r = S51 * d1r + S52 * d2r;
+            let e1i = S51 * d1i + S52 * d2i;
+            let e2r = S52 * d1r - S51 * d2r;
+            let e2i = S52 * d1i - S51 * d2i;
+            yr[o] = a0r + t1r + t2r;
+            yi[o] = a0i + t1i + t2i;
+            // b -/+ i e
+            yr[o + ns] = b1r + e1i;
+            yi[o + ns] = b1i - e1r;
+            yr[o + 4 * ns] = b1r - e1i;
+            yi[o + 4 * ns] = b1i + e1r;
+            yr[o + 2 * ns] = b2r + e2i;
+            yi[o + 2 * ns] = b2i - e2r;
+            yr[o + 3 * ns] = b2r - e2i;
+            yi[o + 3 * ns] = b2i + e2r;
+        }
+    }
+}
+
+// Odd prime radix `r`: y_q = a_0 + sum over t of (c_qt T_t - i s_qt D_t)
+// with T_t = a_t + a_(r-t), D_t = a_t - a_(r-t), pairing q with r - q.
+fn passg(p: Pass, n: usize, xr: List<f64>, xi: List<f64>, yr: List<f64>, yi: List<f64>, vr: List<f64>, vi: List<f64>) {
+    let r = p.r;
+    let ns = p.ns;
+    let m = n / r;
+    let h = (r - 1) / 2;
+    let twr = p.twr;
+    let twi = p.twi;
+    let cr = p.cr;
+    let ci = p.ci;
+    for b in 0..m / ns {
+        let ji = b * ns;
+        let jo = b * ns * r;
+        for k in 0..ns {
+            let i = ji + k;
+            let o = jo + k;
+            let a0r = xr[i];
+            let a0i = xi[i];
+            for q in 1..r {
+                let ur = xr[i + q * m];
+                let ui = xi[i + q * m];
+                if ns > 1 {
+                    let wr = twr[(q - 1) * ns + k];
+                    let wi = twi[(q - 1) * ns + k];
+                    vr[q] = ur * wr - ui * wi;
+                    vi[q] = ur * wi + ui * wr;
+                } else {
+                    vr[q] = ur;
+                    vi[q] = ui;
+                }
+            }
+            // Sums in vr[r + t] / vi[r + t], differences in place.
+            let s0r = a0r;
+            let s0i = a0i;
+            for t in 1..=h {
+                let pr = vr[t];
+                let pi = vi[t];
+                let qr = vr[r - t];
+                let qi = vi[r - t];
+                vr[r + t] = pr + qr;
+                vi[r + t] = pi + qi;
+                vr[t] = pr - qr;
+                vi[t] = pi - qi;
+                s0r += pr + qr;
+                s0i += pi + qi;
+            }
+            yr[o] = s0r;
+            yi[o] = s0i;
+            for q in 1..=h {
+                let br = a0r;
+                let bi = a0i;
+                let er = 0.0;
+                let ei = 0.0;
+                let idx: usize = 0;
+                for t in 1..=h {
+                    idx += q;
+                    if idx >= r { idx -= r; }
+                    let c = cr[idx];
+                    let s = ci[idx];
+                    br += c * vr[r + t];
+                    bi += c * vi[r + t];
+                    // s is -sin, so -i sin D = i s D
+                    er += s * vr[t];
+                    ei += s * vi[t];
+                }
+                // y_q = b + i e', y_(r-q) = b - i e' with e' = (er, ei)
+                yr[o + q * ns] = br - ei;
+                yi[o + q * ns] = bi + er;
+                yr[o + (r - q) * ns] = br + ei;
+                yi[o + (r - q) * ns] = bi - er;
+            }
+        }
+    }
+}

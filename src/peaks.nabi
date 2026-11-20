@@ -1,0 +1,156 @@
+//! Peak finding as SciPy's `find_peaks`: local maxima (a flat top counts
+//! once, at its middle), then filtered by height, by distance (highest
+//! first) and by topographic prominence.
+
+use pkg::SignalError;
+use pkg::convert::{RealSamples, vector};
+use core::array::{Array, Vector};
+
+/// The peaks `find_peaks` kept, in increasing position, with the
+/// properties it measured.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Peaks {
+    /// Sample positions of the peaks.
+    pub indices: Vector<usize>;
+    /// `x` at each peak.
+    pub heights: Vector<f64>;
+    /// How far each peak stands above the higher of its two bases.
+    pub prominences: Vector<f64>;
+    /// The lowest point between each peak and the next higher sample on
+    /// its left (or the start).
+    pub left_bases: Vector<usize>;
+    /// The same on the right.
+    pub right_bases: Vector<usize>;
+}
+
+impl Peaks {
+    /// The number of peaks.
+    pub fn len(self) -> usize { self.indices.len() }
+}
+
+// Local maxima, flat tops at their (lower) middle.
+fn maxima(x: List<f64>) -> List<usize> {
+    let out: List<usize> = List::new();
+    let n = x.len();
+    if n < 3 { return out; }
+    let i: usize = 1;
+    let last = n - 1;
+    while i < last {
+        if x[i - 1] < x[i] {
+            let ahead = i + 1;
+            while ahead < last && x[ahead] == x[i] { ahead += 1; }
+            if x[ahead] < x[i] {
+                out.push((i + ahead - 1) / 2);
+                i = ahead;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+// Prominence and bases of the peak at `p`.
+fn prominence_of(x: List<f64>, p: usize) -> (f64, usize, usize) {
+    let h = x[p];
+    let lb = p;
+    let lmin = h;
+    let i = p;
+    loop {
+        if x[i] > h { break; }
+        if x[i] < lmin {
+            lmin = x[i];
+            lb = i;
+        }
+        if i == 0 { break; }
+        i -= 1;
+    }
+    let rb = p;
+    let rmin = h;
+    let j = p;
+    while j < x.len() && x[j] <= h {
+        if x[j] < rmin {
+            rmin = x[j];
+            rb = j;
+        }
+        j += 1;
+    }
+    (h - lmin.max(rmin), lb, rb)
+}
+
+/// The peaks of `x`: samples higher than both neighbours (a flat top
+/// counts once, at its middle; the ends never count). Then, each only
+/// when given: keep peaks at least `height` high; keep peaks at least
+/// `distance` samples apart, the highest first; keep peaks with
+/// prominence at least `prominence`. NaN samples are never peaks.
+///
+/// ```nabi
+/// use core::array::Vector;
+///
+/// let x: Vector<f64> = [0, 2, 0, 1, 0, 3, 3, 0, 1, 0];
+/// let p = try signal::find_peaks(x);
+/// println(p.indices); // [1, 3, 5, 8]
+/// let tall = try signal::find_peaks(x, height: 1.5, distance: 2);
+/// println(tall.indices); // [1, 5]
+/// println(tall.prominences); // [2.0, 3.0]
+/// ```
+pub fn find_peaks(x: some RealSamples, height: f64? = none, distance: usize? = none, prominence: f64? = none) throws (SignalError) -> Peaks {
+    let xs = x.to_reals();
+    if distance == 0 {
+        throw SignalError::length("`find_peaks` distance", 0, "at least 1 sample (1 keeps every peak)");
+    }
+    let peaks = maxima(xs);
+    if let h = height {
+        peaks.retain(|p| xs[p] >= h);
+    }
+    if let d = distance {
+        // Visit peaks from highest; a kept one removes its near neighbours.
+        let m = peaks.len();
+        let order = List::from_fn(m, |i| i);
+        order.sort_by(|a, b| xs[peaks[a]].total_cmp(xs[peaks[b]]));
+        let keep = List::filled(m, true);
+        let k = m;
+        while k > 0 {
+            k -= 1;
+            let j = order[k];
+            if !keep[j] { continue; }
+            let l = j;
+            while l > 0 && peaks[j] - peaks[l - 1] < d {
+                keep[l - 1] = false;
+                l -= 1;
+            }
+            let r = j + 1;
+            while r < m && peaks[r] - peaks[j] < d {
+                keep[r] = false;
+                r += 1;
+            }
+        }
+        let kept: List<usize> = List::new();
+        for i in 0..m {
+            if keep[i] { kept.push(peaks[i]); }
+        }
+        peaks = kept;
+    }
+    let proms: List<f64> = List::new();
+    let lbs: List<usize> = List::new();
+    let rbs: List<usize> = List::new();
+    let out: List<usize> = List::new();
+    for p in peaks {
+        let (pr, lb, rb) = prominence_of(xs, p);
+        if let pmin = prominence {
+            if !(pr >= pmin) { continue; }
+        }
+        out.push(p);
+        proms.push(pr);
+        lbs.push(lb);
+        rbs.push(rb);
+    }
+    let heights = List::from_fn(out.len(), |i| xs[out[i]]);
+    let m = out.len();
+    Peaks {
+        indices: Array::view_list(out, [m]),
+        heights: vector(heights),
+        prominences: vector(proms),
+        left_bases: Array::view_list(lbs, [m]),
+        right_bases: Array::view_list(rbs, [m]),
+    }
+}

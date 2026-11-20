@@ -1,0 +1,335 @@
+// Filter design against closed forms and known responses; filtering
+// against direct recurrences; zero phase; resampling.
+
+use pkg::SignalError;
+use pkg::filter::{Band, Iir, Zpk, iirfilter, butter, cheby1, cheby2, bessel, firwin, sos_to_ba};
+use pkg::filter::{freqz, sosfreqz, resample, decimate, detrend, Detrend};
+use pkg::filter::{lfilter, lfilter_state, lfilter_zi, sosfilt, sosfilt_state, sosfilt_zi, filtfilt, sosfiltfilt};
+use pkg::tests::suite::{expect, close, noise, fails, error_of, message};
+use pkg::window::Window;
+use core::array::{Array, Matrix, Vector};
+use core::num::Complex;
+
+// |H| of `sos` at `f` (units of Nyquist).
+fn gain(sos: Matrix<f64>, f: f64) -> Complex<f64> {
+    let w = f64::PI * f;
+    let flat = sos.to_list();
+    let z = Complex { re: w.cos(), im: -w.sin() };
+    let h = Complex { re: 1.0, im: 0.0 };
+    for r in 0..sos.shape()[0] {
+        let b = z * (z * flat[6 * r + 2] + flat[6 * r + 1]) + flat[6 * r];
+        let a = z * (z * flat[6 * r + 5] + flat[6 * r + 4]) + flat[6 * r + 3];
+        h = h * (b / a);
+    }
+    h
+}
+
+const R2: f64 = 0.70710678118654752440;
+
+#[test]
+fn butterworth_closed_forms() {
+    // Order 2 at half Nyquist: K = tan(pi / 4) = 1.
+    let (b, a) = sos_to_ba(try! butter(2, Band::Lowpass(0.5)));
+    let bl = b.to_list();
+    let al = a.to_list();
+    let d = 2.0 + 2.0f64.sqrt();
+    close(bl[0], 1.0 / d, 1e-15, "b0");
+    close(bl[1], 2.0 / d, 1e-15, "b1");
+    close(bl[2], 1.0 / d, 1e-15, "b2");
+    close(al[1], 0.0, 1e-15, "a1");
+    close(al[2], (2.0 - 2.0f64.sqrt()) / d, 1e-15, "a2");
+    // Order 1: H = K (1 + z^-1) / ((1 + K) + (K - 1) z^-1).
+    let k = (f64::PI * 0.3 / 2.0).tan();
+    let (b, a) = (try! iirfilter(1, Band::Lowpass(0.3), Iir::Butter)).to_ba();
+    close(b.to_list()[0], k / (1.0 + k), 1e-15, "first order b0");
+    close(a.to_list()[1], (k - 1.0) / (1.0 + k), 1e-15, "first order a1");
+    for n in [1usize, 2, 3, 4, 7, 12, 20, 40] {
+        for fc in [0.05, 0.3, 0.8] {
+            let sos = try! butter(n, Band::Lowpass(fc));
+            close(gain(sos, 0.0).abs(), 1.0, 1e-12, f"butter {n} dc");
+            close(gain(sos, fc).abs(), R2, 1e-10, f"butter {n} at fc {fc}");
+            expect(gain(sos, 0.999).abs() < gain(sos, fc).abs(), "falls past fc");
+            let hp = try! butter(n, Band::Highpass(fc));
+            close(gain(hp, 1.0).abs(), 1.0, 1e-12, f"highpass {n} nyquist");
+            close(gain(hp, fc).abs(), R2, 1e-10, f"highpass {n} at fc");
+        }
+    }
+    let bp = try! butter(4, Band::Bandpass(0.2, 0.4));
+    expect(bp.shape() == [4, 6], "band-pass doubles the order");
+    close(gain(bp, 0.2).abs(), R2, 1e-10, "band-pass low edge");
+    close(gain(bp, 0.4).abs(), R2, 1e-10, "band-pass high edge");
+    // Centre in the warped domain: tan(pi f / 2)^2 = tan(0.1 pi) tan(0.2 pi).
+    let fc = 2.0 / f64::PI * ((f64::PI * 0.1).tan() * (f64::PI * 0.2).tan()).sqrt().atan();
+    close(gain(bp, fc).abs(), 1.0, 1e-10, "band-pass centre");
+    let bs = try! butter(3, Band::Bandstop(0.2, 0.4));
+    close(gain(bs, 0.0).abs(), 1.0, 1e-12, "band-stop dc");
+    close(gain(bs, 1.0).abs(), 1.0, 1e-12, "band-stop nyquist");
+    close(gain(bs, 0.2).abs(), R2, 1e-10, "band-stop edge");
+    expect(gain(bs, fc).abs() < 1e-8, "band-stop notch");
+}
+
+#[test]
+fn chebyshev_ripple() {
+    for n in [1usize, 2, 3, 4, 5, 8] {
+        let rp = 1.0;
+        let sos = try! cheby1(n, rp, Band::Lowpass(0.3));
+        let edge = 10.0 ** (-rp / 20.0);
+        close(gain(sos, 0.3).abs(), edge, 1e-10, f"cheby1 {n} edge");
+        let dc = if n % 2 == 0 { edge } else { 1.0 };
+        close(gain(sos, 0.0).abs(), dc, 1e-10, f"cheby1 {n} dc");
+        // Pass band stays within [edge, 1].
+        for i in 0..30 {
+            let g = gain(sos, 0.3 * (i as f64) / 30.0).abs();
+            expect(g <= 1.0 + 1e-10 && g >= edge - 1e-10, f"cheby1 {n} ripple {g}");
+        }
+        let rs = 40.0;
+        let s2 = try! cheby2(n, rs, Band::Lowpass(0.3));
+        let stop = 10.0 ** (-rs / 20.0);
+        close(gain(s2, 0.3).abs(), stop, 1e-10, f"cheby2 {n} stop edge");
+        close(gain(s2, 0.0).abs(), 1.0, 1e-10, f"cheby2 {n} dc");
+        for i in 0..30 {
+            let f = 0.3 + 0.69 * (i as f64) / 30.0;
+            expect(gain(s2, f).abs() <= stop * (1.0 + 1e-8), f"cheby2 {n} stop band at {f}");
+        }
+    }
+}
+
+// The analog prototype poles behind a digital low-pass design at `fc`
+// (undo the bilinear transform at fs = 2 and the pre-warped scaling).
+fn analog_poles(z: Zpk, fc: f64) -> List<Complex<f64>> {
+    let wl = 4.0 * (f64::PI * fc / 2.0).tan();
+    let out: List<Complex<f64>> = List::new();
+    for p in z.poles {
+        out.push((p - 1.0) / (p + 1.0) * (4.0 / wl));
+    }
+    out.sort_by(|a, b| a.im.total_cmp(b.im));
+    out
+}
+
+#[test]
+fn bessel_design() {
+    // Roots of s^2 + 3s + 3 and s^3 + 6s^2 + 15s + 15 scaled by 3^-1/2 and 15^-1/3.
+    let p2 = analog_poles(try! iirfilter(2, Band::Lowpass(0.3), Iir::Bessel), 0.3);
+    close(p2[0].re, -0.8660254037844386, 1e-12, "bessel 2 re");
+    close(p2[0].im, -0.5, 1e-12, "bessel 2 im");
+    let p3 = analog_poles(try! iirfilter(3, Band::Lowpass(0.3), Iir::Bessel), 0.3);
+    close(p3[0].re, -0.7456403858480766, 1e-12, "bessel 3 complex re");
+    close(p3[0].im, -0.7113666249728352, 1e-12, "bessel 3 complex im");
+    close(p3[1].re, -0.9416000265332067, 1e-12, "bessel 3 real");
+    for n in [1usize, 2, 3, 4, 6, 10, 12, 16] {
+        let sos = try! bessel(n, Band::Lowpass(0.2));
+        close(gain(sos, 0.0).abs(), 1.0, 1e-10, f"bessel {n} dc");
+        if n >= 2 {
+            // Flatter group delay than Butterworth of the same order.
+            let bw = try! butter(n, Band::Lowpass(0.2));
+            let spread = |q: Matrix<f64>| -> f64 {
+                let d = |f: f64| -> f64 {
+                    let h = 1e-5;
+                    let a = gain(q, f + h).arg() - gain(q, f - h).arg();
+                    -a / (2.0 * h * f64::PI)
+                };
+                (d(0.12) - d(0.01)).abs() / d(0.01)
+            };
+            expect(spread(sos) < 0.5 * spread(bw), f"bessel {n} delay spread {spread(sos)} vs butter {spread(bw)}");
+        }
+    }
+    expect(fails(|| try bessel(17, Band::Lowpass(0.2))), "bessel above 16 throws");
+}
+
+#[test]
+fn high_order_stays_accurate() {
+    // A single (b, a) of this order would be useless; sections are fine.
+    let sos = try! butter(40, Band::Bandpass(0.1, 0.12));
+    expect(sos.shape() == [40, 6], "40 sections");
+    close(gain(sos, 0.1).abs(), R2, 1e-6, "narrow band edge");
+    let y = try! sosfilt(sos, noise(2000, 3));
+    for v in y { expect(v.is_finite(), "finite output"); }
+}
+
+#[test]
+fn firwin_design() {
+    // Hand-computed: 3 taps at half Nyquist, Hamming.
+    let h = (try! firwin(3, Band::Lowpass(0.5))).to_list();
+    let side = 0.08 * (1.0 / f64::PI);
+    let s = 2.0 * side + 0.5;
+    close(h[0], side / s, 1e-15, "h0");
+    close(h[1], 0.5 / s, 1e-15, "h1");
+    for taps in [11usize, 31, 101] {
+        let lp = (try! firwin(taps, Band::Lowpass(0.25))).to_list();
+        close(lp.sum(), 1.0, 1e-14, "unit dc gain");
+        for i in 0..taps { close(lp[i], lp[taps - 1 - i], 1e-16, "linear phase"); }
+        let hp = (try! firwin(taps, Band::Highpass(0.25))).to_list();
+        let alt = 0.0;
+        for i in 0..taps { alt += if i % 2 == 0 { hp[i] } else { -hp[i] }; }
+        close(alt.abs(), 1.0, 1e-14, "unit nyquist gain");
+        let bp = try! firwin(taps, Band::Bandpass(0.2, 0.4), window: Window::Kaiser(6.0));
+        let a: Vector<f64> = [1];
+        let r = try! freqz(bp, a, n: 2000, fs: 2.0);
+        close(r.magnitude()[600], 1.0, 1e-12, "band centre gain");
+        let bs = (try! firwin(taps, Band::Bandstop(0.2, 0.4))).to_list();
+        close(bs.sum(), 1.0, 1e-14, "band-stop dc");
+    }
+    expect(fails(|| try firwin(10, Band::Highpass(0.3))), "even high-pass throws");
+    expect(message(|| try firwin(10, Band::Highpass(0.3))).contains("11"), "error suggests an odd count");
+}
+
+#[test]
+fn lfilter_against_recurrence() {
+    let b: List<f64> = [0.2, -0.1, 0.05];
+    let a: List<f64> = [2.0, -0.6, 0.18];
+    let x = noise(300, 11);
+    let y = (try! lfilter(b, a, x)).to_list();
+    for t in 0..300usize {
+        let s = 0.0;
+        for k in 0..3usize {
+            if t >= k { s += b[k] * x[t - k]; }
+            if k > 0 && t >= k { s -= a[k] * y[t - k]; }
+        }
+        close(y[t], s / a[0], 1e-15, f"recurrence at {t}");
+    }
+    // FIR: lfilter is convolution.
+    let h = noise(17, 2);
+    let y = (try! lfilter(h, [1.0], x)).to_list();
+    let c = (try! pkg::convolve(x, h)).to_list();
+    for t in 0..300usize { close(y[t], c[t], 1e-13, "fir = convolve"); }
+    // Block by block equals all at once.
+    let zi: Vector<f64> = Array::zeros([2]);
+    let (y1, z1) = try! lfilter_state(b, a, List::from_fn(120, |i| x[i]), zi);
+    let (y2, _) = try! lfilter_state(b, a, List::from_fn(180, |i| x[120 + i]), z1);
+    let whole = (try! lfilter(b, a, x)).to_list();
+    close(y1.to_list()[119], whole[119], 1e-15, "block 1");
+    close(y2.to_list()[0], whole[120], 1e-15, "block 2");
+    // Integrator (a pole on the unit circle) is allowed.
+    let cs = (try! lfilter([1.0], [1.0, -1.0], [1.0, 1.0, 1.0])).to_list();
+    expect(cs == [1.0, 2.0, 3.0], "cumulative sum");
+}
+
+#[test]
+fn sections_match_transfer_function() {
+    let sos = try! cheby1(4, 0.5, Band::Lowpass(0.25));
+    let (b, a) = sos_to_ba(sos);
+    let x = noise(500, 5);
+    let y1 = (try! sosfilt(sos, x)).to_list();
+    let y2 = (try! lfilter(b, a, x)).to_list();
+    for t in 0..500usize { close(y1[t], y2[t], 1e-12, "sosfilt = lfilter"); }
+    // Steady-state start: a constant passes with no transient.
+    let zi = try! sosfilt_zi(sos);
+    let (y, _) = try! sosfilt_state(sos, List::filled(50, 2.0), zi .* 2.0);
+    let dc = gain(sos, 0.0).re;
+    for v in y { close(v, 2.0 * dc, 1e-12, "no transient"); }
+    let zl = (try! lfilter_zi([1.0], [1.0, -0.5])).to_list();
+    close(zl[0], 1.0, 1e-15, "lfilter_zi");
+}
+
+#[test]
+fn zero_phase() {
+    let sos = try! butter(4, Band::Lowpass(0.2));
+    let n: usize = 2000;
+    // A tone in the pass band comes out in phase, scaled by |H|^2.
+    let f = 0.05;
+    let x = List::from_fn(n, |t| (f64::PI * f * (t as f64)).sin());
+    let y = (try! sosfiltfilt(sos, x)).to_list();
+    let g2 = gain(sos, f).norm_sqr();
+    for t in 200..1800usize {
+        close(y[t], g2 * x[t], 1e-6, f"sosfiltfilt in phase at {t}");
+    }
+    let (b, a) = sos_to_ba(sos);
+    let y2 = (try! filtfilt(b, a, x)).to_list();
+    for t in 200..1800usize {
+        close(y2[t], g2 * x[t], 1e-6, f"filtfilt in phase at {t}");
+    }
+    // A causal filter delays the same tone.
+    let yc = (try! sosfilt(sos, x)).to_list();
+    expect((yc[1000] - gain(sos, f).abs() * x[1000]).abs() > 1e-2, "causal output is shifted");
+    // Short input needs a shorter pad.
+    expect(fails(|| try filtfilt(b, a, [1.0, 2.0, 3.0])), "too short throws");
+    expect((try! filtfilt(b, a, [1.0, 2.0, 3.0], padlen: 2)).len() == 3, "short with padlen");
+}
+
+#[test]
+fn frequency_response() {
+    // Moving average of 2: H = cos(w / 2) e^(-i w / 2).
+    let r = try! freqz([0.5, 0.5], [1.0], n: 8);
+    let w = r.w.to_list();
+    let h = r.h.to_list();
+    for k in 0..8usize {
+        close(w[k], f64::PI * (k as f64) / 8.0, 1e-15, "grid");
+        close(h[k].abs(), (w[k] / 2.0).cos(), 1e-15, "|H|");
+        close(h[k].arg(), -w[k] / 2.0, 1e-15, "phase");
+    }
+    let whole = try! freqz([1.0], [1.0, -0.5], n: 4, whole: true, fs: 4.0);
+    expect(whole.w.to_list() == [0.0, 1.0, 2.0, 3.0], "whole circle in Hz");
+    close(whole.h.to_list()[2].re, 1.0 / 1.5, 1e-15, "at nyquist");
+    let sos = try! butter(3, Band::Lowpass(100.0), fs: 1000.0);
+    let s = try! sosfreqz(sos, n: 10, fs: 1000.0);
+    close(s.magnitude()[2], R2, 1e-12, "sosfreqz at cutoff");
+    close(s.db()[2], -3.0103, 1e-4, "-3 dB");
+}
+
+#[test]
+fn unstable_filters_are_refused() {
+    match error_of(|| try lfilter([1.0], [1.0, -2.0], [1.0])) {
+        e: SignalError => match e {
+            Unstable { what, radius, fix } => {
+                close(radius, 2.0, 1e-12, "radius");
+                expect(fix.contains("sosfilt"), "fix names sosfilt");
+            },
+            _ => panic(f"wrong error {e}"),
+        },
+        none => panic("no error"),
+    }
+    let bad: Matrix<f64> = [[1, 0, 0, 1, -2.5, 1]];
+    expect(fails(|| try sosfilt(bad, [1.0])), "unstable section throws");
+    expect(fails(|| try lfilter([1.0], [0.0, 1.0], [1.0])), "a[0] = 0 throws");
+    let wide: Matrix<f64> = [[1, 0, 0]];
+    expect(fails(|| try sosfilt(wide, [1.0])), "wrong shape throws");
+}
+
+#[test]
+fn band_checks() {
+    expect(fails(|| try butter(4, Band::Lowpass(1.0))), "cutoff at nyquist throws");
+    expect(fails(|| try butter(4, Band::Lowpass(0.0))), "cutoff 0 throws");
+    expect(fails(|| try butter(4, Band::Bandpass(0.4, 0.2))), "reversed band throws");
+    expect(fails(|| try butter(0, Band::Lowpass(0.2))), "order 0 throws");
+    expect(fails(|| try cheby1(4, -1.0, Band::Lowpass(0.2))), "negative ripple throws");
+    expect(message(|| try butter(4, Band::Lowpass(100.0))).contains("fs:"), "forgot fs hint");
+    // In Hz with fs.
+    expect((try! butter(4, Band::Lowpass(100.0), fs: 1000.0)).shape() == [2, 6], "fs in Hz");
+}
+
+#[test]
+fn resampling() {
+    // A band-limited periodic signal resamples exactly.
+    let n: usize = 64;
+    let x = List::from_fn(n, |t| (2.0 * f64::PI * 3.0 * (t as f64) / 64.0).sin() + 0.5 * (2.0 * f64::PI * 5.0 * (t as f64) / 64.0).cos());
+    for num in [64usize, 100, 128, 37, 32, 20] {
+        let y = (try! resample(x, num)).to_list();
+        expect(y.len() == num, "length");
+        if num > 10 {
+            for t in 0..num {
+                let u = (t as f64) * 64.0 / (num as f64);
+                let want = (2.0 * f64::PI * 3.0 * u / 64.0).sin() + 0.5 * (2.0 * f64::PI * 5.0 * u / 64.0).cos();
+                close(y[t], want, 1e-12, f"resample {num} at {t}");
+            }
+        }
+    }
+    // Decimation keeps a slow tone and the length ceil(n / q).
+    let x = List::from_fn(1000, |t| (2.0 * f64::PI * 0.01 * (t as f64)).sin());
+    for q in [2usize, 3, 5, 10] {
+        let y = (try! decimate(x, q)).to_list();
+        expect(y.len() == (1000 + q - 1) / q, "decimate length");
+        for i in 20..y.len() - 20 {
+            close(y[i], x[i * q], 1.5e-2, f"decimate {q} at {i}");
+        }
+        let yf = (try! decimate(x, q, fir: true)).to_list();
+        for i in 20..yf.len() - 20 {
+            close(yf[i], x[i * q], 1e-2, f"fir decimate {q} at {i}");
+        }
+    }
+    let line = List::from_fn(10, |t| 3.0 * (t as f64) - 7.0);
+    for v in try! detrend(line) { close(v, 0.0, 1e-13, "line removed"); }
+    let c = (try! detrend([1.0, 3.0], Detrend::Constant)).to_list();
+    expect(c == [-1.0, 1.0], "mean removed");
+    expect(fails(|| try resample([1.0], 0)), "num 0 throws");
+    expect(fails(|| try decimate([1.0], 0)), "q 0 throws");
+}
