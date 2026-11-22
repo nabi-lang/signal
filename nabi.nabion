@@ -1,6 +1,6 @@
 Package {
     name: "signal",
-    version: "0.1.0",
+    version: "0.1.1",
     nabi_version: "0.1.0",
     toolchain: "0.1",
     description: "Signal processing: FFT of any length, convolution, windows, FIR / IIR filter design and filtering, spectral estimation, peaks",
