@@ -11,4 +11,7 @@ Package {
     deps: {
         "linalg": Dep::path("../linalg", version: "^0.1"),
     },
+    dev_deps: {
+        "stats": Dep::path("../stats", version: "^0.1"),
+    },
 }
