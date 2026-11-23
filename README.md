@@ -89,7 +89,7 @@ work over `par` workers.
 
 ## Docs
 
-https://packages.nabi-lang.org/packages/signal/latest/docs
+https://docs.nabi-lang.org/packages/signal/latest
 
 ## License
 
