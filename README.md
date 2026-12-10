@@ -17,7 +17,7 @@ recipe carries over.
 nabi add signal
 ```
 
-Needs Nabi 0.1 or later. Depends on [linalg](https://github.com/nabi-lang/linalg)
+Needs Nabi 0.2 or later. Depends on [linalg](https://github.com/nabi-lang/linalg)
 (`nabi add` fetches it). No C libraries: every target works, wasm included.
 
 ## Usage
