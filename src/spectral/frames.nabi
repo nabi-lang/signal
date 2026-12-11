@@ -2,7 +2,7 @@
 //! (Griffin and Lim 1984), and the spectrogram, with SciPy's framing.
 
 use pkg::SignalError;
-use pkg::convert::{RealSamples, vector, split};
+use pkg::convert::{RealSamples, split, vector};
 use pkg::fft::freq::rfftfreq;
 use pkg::fft::real::RealPlan;
 use pkg::filter::resample::Detrend;

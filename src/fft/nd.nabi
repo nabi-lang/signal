@@ -2,8 +2,8 @@
 //! every line of the array along that axis (row-column method).
 
 use pkg::SignalError;
-use pkg::convert::{split, join_shape, reals};
-use pkg::fft::plan::{Plan, Norm};
+use pkg::convert::{join_shape, reals, split};
+use pkg::fft::plan::{Norm, Plan};
 use pkg::fft::real::RealPlan;
 use core::array::{Array, Matrix};
 use core::num::Complex;

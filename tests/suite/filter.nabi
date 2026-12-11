@@ -2,10 +2,10 @@
 // against direct recurrences; zero phase; resampling.
 
 use pkg::SignalError;
-use pkg::filter::{Band, Iir, Zpk, iirfilter, butter, cheby1, cheby2, bessel, firwin, sos_to_ba};
-use pkg::filter::{freqz, sosfreqz, resample, decimate, detrend, Detrend};
-use pkg::filter::{lfilter, lfilter_state, lfilter_zi, sosfilt, sosfilt_state, sosfilt_zi, filtfilt, sosfiltfilt};
-use pkg::tests::suite::{expect, close, noise, fails, error_of, message};
+use pkg::filter::{Band, Iir, Zpk, bessel, butter, cheby1, cheby2, firwin, iirfilter, sos_to_ba};
+use pkg::filter::{Detrend, decimate, detrend, freqz, resample, sosfreqz};
+use pkg::filter::{filtfilt, lfilter, lfilter_state, lfilter_zi, sosfilt, sosfilt_state, sosfilt_zi, sosfiltfilt};
+use pkg::tests::suite::{close, error_of, expect, fails, message, noise};
 use pkg::window::Window;
 use core::array::{Array, Matrix, Vector};
 use core::num::Complex;

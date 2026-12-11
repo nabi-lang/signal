@@ -11,11 +11,11 @@ pub(pkg) mod poly;
 pub mod resample;
 pub mod response;
 
-pub use apply::{lfilter, lfilter_state, lfilter_zi, sosfilt, sosfilt_state, sosfilt_zi, filtfilt, sosfiltfilt};
+pub use apply::{filtfilt, lfilter, lfilter_state, lfilter_zi, sosfilt, sosfilt_state, sosfilt_zi, sosfiltfilt};
 pub use fir::firwin;
-pub use iir::{Iir, Zpk, iirfilter, butter, cheby1, cheby2, bessel, sos_to_ba};
-pub use resample::{resample, decimate, detrend, Detrend};
-pub use response::{freqz, sosfreqz, Response};
+pub use iir::{Iir, Zpk, bessel, butter, cheby1, cheby2, iirfilter, sos_to_ba};
+pub use resample::{Detrend, decimate, detrend, resample};
+pub use response::{Response, freqz, sosfreqz};
 
 use pkg::SignalError;
 

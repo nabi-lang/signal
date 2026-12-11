@@ -4,7 +4,7 @@
 //! full complex FFT. About half the work of a complex FFT of n.
 
 use pkg::SignalError;
-use pkg::fft::plan::{Plan, Norm};
+use pkg::fft::plan::{Norm, Plan};
 use pkg::fft::stockham::cis;
 use core::array::Vector;
 use core::num::Complex;

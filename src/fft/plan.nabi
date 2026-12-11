@@ -1,7 +1,7 @@
 //! `Plan`: a length's passes and twiddles, built once and reused.
 
 use pkg::SignalError;
-use pkg::convert::{split, join};
+use pkg::convert::{join, split};
 use pkg::fft::bluestein::Bluestein;
 use pkg::fft::stockham::{Stockham, factor};
 use core::array::Vector;

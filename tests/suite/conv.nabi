@@ -1,8 +1,8 @@
 // Convolution and correlation: modes, direct against FFT, 2-d, the
 // operators.
 
-use pkg::conv::{convolve, correlate, convolve2d, correlate2d, correlation_lags, Mode, Method};
-use pkg::tests::suite::{expect, close, noise, fails};
+use pkg::conv::{Method, Mode, convolve, convolve2d, correlate, correlate2d, correlation_lags};
+use pkg::tests::suite::{close, expect, fails, noise};
 use core::array::{Array, Matrix, Vector};
 
 fn ldiff(a: List<f64>, b: List<f64>) -> f64 {

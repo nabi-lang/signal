@@ -5,7 +5,7 @@
 //! `correlate2d` on matrices. Input with no samples gives an empty
 //! result, so the operators never throw.
 
-use pkg::conv::{convolve, correlate, convolve2d, correlate2d};
+use pkg::conv::{convolve, convolve2d, correlate, correlate2d};
 use core::array::{Array, Matrix, Vector};
 
 /// `a ⊛ b`: the full linear convolution.

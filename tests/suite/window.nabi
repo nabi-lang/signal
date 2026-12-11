@@ -1,7 +1,7 @@
 // Windows against their closed forms; the Bessel function I0.
 
-use pkg::tests::suite::{expect, close, fails};
-use pkg::window::{Window, get, hann, hamming, blackman, bartlett, kaiser, kaiser_beta, tukey, gaussian, i0e};
+use pkg::tests::suite::{close, expect, fails};
+use pkg::window::{Window, bartlett, blackman, gaussian, get, hamming, hann, i0e, kaiser, kaiser_beta, tukey};
 use core::array::Vector;
 
 fn each(w: Vector<f64>, f: fn(f64) -> f64, tol: f64, what: str) {

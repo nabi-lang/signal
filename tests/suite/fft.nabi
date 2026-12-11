@@ -1,9 +1,9 @@
 // FFT: against the O(n^2) DFT, round trips, Parseval, closed forms,
 // real and n-d transforms, DCT / DST, frequencies, edge cases.
 
-use pkg::fft::{dct, idct, dst, idst, fftfreq, rfftfreq, fftshift, ifftshift, next_fast_len};
-use pkg::fft::{fft, ifft, rfft, irfft, fftn, ifftn, fft2, ifft2, rfftn, irfftn, Plan, RealPlan, Norm};
-use pkg::tests::suite::{expect, close, cnoise, noise, slow_dft, cdiff, rdiff, cmax, fails};
+use pkg::fft::{Norm, Plan, RealPlan, fft, fft2, fftn, ifft, ifft2, ifftn, irfft, irfftn, rfft, rfftn};
+use pkg::fft::{dct, dst, fftfreq, fftshift, idct, idst, ifftshift, next_fast_len, rfftfreq};
+use pkg::tests::suite::{cdiff, close, cmax, cnoise, expect, fails, noise, rdiff, slow_dft};
 use core::array::{Array, Matrix, Vector};
 use core::num::Complex;
 

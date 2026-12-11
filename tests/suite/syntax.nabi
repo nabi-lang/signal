@@ -1,7 +1,7 @@
 // Unit literals read as documented.
 
 use pkg::filter::{Band, butter, sosfreqz};
-use pkg::tests::suite::{expect, close};
+use pkg::tests::suite::{close, expect};
 
 #[test]
 fn unit_literals() {

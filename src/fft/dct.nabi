@@ -8,7 +8,7 @@
 
 use pkg::SignalError;
 use pkg::convert::{RealSamples, vector};
-use pkg::fft::plan::{Plan, Norm};
+use pkg::fft::plan::{Norm, Plan};
 use pkg::fft::stockham::cis;
 use core::array::Vector;
 
