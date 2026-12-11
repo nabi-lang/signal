@@ -2,7 +2,7 @@
 //! at each frequency: O(points * taps), exact to rounding.
 
 use pkg::SignalError;
-use pkg::convert::{RealSamples, vector, join};
+use pkg::convert::{RealSamples, join, vector};
 use core::array::{Matrix, Vector};
 use core::num::Complex;
 

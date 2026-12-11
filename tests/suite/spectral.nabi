@@ -3,8 +3,8 @@
 
 use pkg::filter::Detrend;
 use pkg::peaks::find_peaks;
-use pkg::spectral::{welch, periodogram, stft, istft, spectrogram, hilbert, envelope, Scaling};
-use pkg::tests::suite::{expect, close, noise, fails};
+use pkg::spectral::{Scaling, envelope, hilbert, istft, periodogram, spectrogram, stft, welch};
+use pkg::tests::suite::{close, expect, fails, noise};
 use pkg::window::Window;
 use core::array::{Array, Vector};
 

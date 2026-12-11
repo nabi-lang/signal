@@ -1,7 +1,7 @@
 // Convolution throughput, direct and FFT, and filtering.
 
-use pkg::conv::{convolve, Method};
-use pkg::filter::{Band, butter, sosfilt, lfilter, firwin};
+use pkg::conv::{Method, convolve};
+use pkg::filter::{Band, butter, firwin, lfilter, sosfilt};
 use core::bench::Bench;
 use core::hint::black_box;
 use std::random::{Rng, Xoshiro256PlusPlus};

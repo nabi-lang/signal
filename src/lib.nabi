@@ -221,11 +221,11 @@ pub mod window;
 mod convert;
 mod error;
 
-pub use conv::{convolve, correlate, convolve2d, correlate2d, Mode, Method};
-pub use convert::{Samples, RealSamples, complex, abs, real, imag, angle};
+pub use conv::{Method, Mode, convolve, convolve2d, correlate, correlate2d};
+pub use convert::{RealSamples, Samples, abs, angle, complex, imag, real};
 pub use error::SignalError;
-pub use fft::{fft, ifft, rfft, irfft, fftn, ifftn, Plan, RealPlan, Norm};
-pub use filter::{Band, butter, cheby1, cheby2, bessel, firwin, lfilter, sosfilt, filtfilt, sosfiltfilt, freqz, sosfreqz};
-pub use peaks::{find_peaks, Peaks};
-pub use spectral::{welch, periodogram, stft, istft, spectrogram, hilbert};
+pub use fft::{Norm, Plan, RealPlan, fft, fftn, ifft, ifftn, irfft, rfft};
+pub use filter::{Band, bessel, butter, cheby1, cheby2, filtfilt, firwin, freqz, lfilter, sosfilt, sosfiltfilt, sosfreqz};
+pub use peaks::{Peaks, find_peaks};
+pub use spectral::{hilbert, istft, periodogram, spectrogram, stft, welch};
 pub use window::Window;

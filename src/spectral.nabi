@@ -6,9 +6,9 @@ pub mod analytic;
 pub mod frames;
 pub mod psd;
 
-pub use analytic::{hilbert, envelope};
-pub use frames::{stft, istft, spectrogram, Stft, Spectrogram};
-pub use psd::{welch, periodogram, Spectrum, Scaling};
+pub use analytic::{envelope, hilbert};
+pub use frames::{Spectrogram, Stft, istft, spectrogram, stft};
+pub use psd::{Scaling, Spectrum, periodogram, welch};
 
 use pkg::SignalError;
 use pkg::fft::fit;

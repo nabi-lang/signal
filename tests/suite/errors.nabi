@@ -1,10 +1,10 @@
 // Every error names the argument, what it got and what to pass.
 
 use pkg::SignalError;
-use pkg::fft::{fft, Plan};
-use pkg::filter::{Band, butter, firwin, lfilter, sosfilt, filtfilt};
+use pkg::fft::{Plan, fft};
+use pkg::filter::{Band, butter, filtfilt, firwin, lfilter, sosfilt};
 use pkg::spectral::welch;
-use pkg::tests::suite::{expect, error_of, message};
+use pkg::tests::suite::{error_of, expect, message};
 use pkg::window::hann;
 use core::array::Matrix;
 

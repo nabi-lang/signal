@@ -14,14 +14,14 @@ pub mod real;
 mod bluestein;
 mod stockham;
 
-pub use dct::{dct, idct, dst, idst};
-pub use freq::{fftfreq, rfftfreq, fftshift, ifftshift};
-pub use nd::{fftn, ifftn, fft2, ifft2, rfftn, irfftn};
-pub use plan::{Plan, Norm, next_fast_len};
+pub use dct::{dct, dst, idct, idst};
+pub use freq::{fftfreq, fftshift, ifftshift, rfftfreq};
+pub use nd::{fft2, fftn, ifft2, ifftn, irfftn, rfftn};
+pub use plan::{Norm, Plan, next_fast_len};
 pub use real::RealPlan;
 
 use pkg::SignalError;
-use pkg::convert::{Samples, RealSamples, join, vector, split};
+use pkg::convert::{RealSamples, Samples, join, split, vector};
 use core::array::Vector;
 use core::num::Complex;
 
